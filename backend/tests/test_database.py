@@ -1366,6 +1366,27 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             stale = await apply_permission_decision(db, approved_id, "denied", "system", "timeout", from_activity=True)
             self.assertEqual(stale["request"]["status"], "approved")
 
+    async def test_old_pending_manual_review_is_not_timed_out_and_can_be_approved(self):
+        from workflows.activities import auto_deny_override
+        async with self.sessions() as db:
+            req_id = await self._create_review(db, "old-manual-review")
+            request = await db.get(PermissionRequestModel, req_id)
+            request.created_at = datetime.now(timezone.utc) - timedelta(days=1)
+            await db.commit()
+        with patch("workflows.activities.async_session", self.sessions):
+            legacy_result = await auto_deny_override(req_id)
+        self.assertEqual(legacy_result["status"], "pending")
+        self.assertTrue(legacy_result["_manualDeadlineDisabled"])
+        async with self.sessions() as db:
+            expired = await apply_permission_decision(db, req_id, "denied", "system", "Old timeout",
+                from_activity=True, expire_only=True)
+            self.assertEqual(expired["request"]["status"], "pending")
+            await db.commit()
+            result = await apply_permission_decision(db, req_id, "approved", "admin", "Checked")
+            await db.commit()
+            self.assertEqual(result["request"]["status"], "approved")
+            self.assertEqual(result["request"]["decidedBy"], "admin")
+
     async def test_failed_approval_rolls_back_request_and_new_identity(self):
         from fastapi import HTTPException
         async with self.sessions() as db:

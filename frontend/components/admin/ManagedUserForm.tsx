@@ -21,6 +21,8 @@ export type ManagedUserFormValue = {
   zoneIds: string[];
 };
 
+export type ManagedUserCreateMode = "password" | "zoho";
+
 type FormProps = {
   form: ManagedUserFormValue;
   onChange: (form: ManagedUserFormValue) => void;
@@ -43,7 +45,7 @@ function IdentityFields({ form, onChange, creating, requireProfile = false }: Pi
   );
 }
 
-function AccessFields({ form, onChange, checkpoints, zones, showEnabled = true, operatorOnly = false, invitation = false }: Pick<FormProps, "form" | "onChange" | "checkpoints" | "zones"> & { showEnabled?: boolean; operatorOnly?: boolean; invitation?: boolean }) {
+function AccessFields({ form, onChange, checkpoints, zones, showEnabled = true, operatorOnly = false, singleRole = false }: Pick<FormProps, "form" | "onChange" | "checkpoints" | "zones"> & { showEnabled?: boolean; operatorOnly?: boolean; singleRole?: boolean }) {
   const operator = form.roles.includes("operator");
   const zoneAdmin = form.roles.includes("zone-admin");
   const roles = [
@@ -57,12 +59,12 @@ function AccessFields({ form, onChange, checkpoints, zones, showEnabled = true, 
     <label className={`${styles.field} ${styles.checkpointField}`}><span>Assigned checkpoint</span><select required value={form.checkpointId ?? ""} onChange={(event) => onChange({ ...form, checkpointId: event.target.value || null })}><option value="" disabled>Select checkpoint</option>{checkpoints.map((checkpoint) => <option key={checkpoint.id} value={checkpoint.id}>{zones.find((zone) => zone.id === (checkpoint.zoneId ?? checkpoint.zone))?.name ?? `Zone ${(checkpoint.zoneId ?? checkpoint.zone).toUpperCase()}`} · {checkpointDisplayName(checkpoint, zones)}</option>)}</select></label>
   </section>;
 
-  if (invitation) return <section className={styles.section} aria-label="Invitation access">
+  if (singleRole) return <section className={styles.section} aria-label="User access">
     <label className={styles.field}><span>Role</span><select required value={form.roles[0] ?? ""} onChange={(event) => {
       const role = event.target.value as "zone-admin" | "operator" | "";
       onChange({ ...form, roles: role ? [role] : [], checkpointId: role === "operator" ? form.checkpointId : null, zoneIds: role === "zone-admin" ? form.zoneIds : [] });
     }}><option value="" disabled>Select role</option><option value="operator">Operator</option><option value="zone-admin">Zone admin</option></select></label>
-    {operator ? <label className={`${styles.field} ${styles.checkpointField}`}><span>Assigned checkpoint</span><select required value={form.checkpointId ?? ""} onChange={(event) => onChange({ ...form, checkpointId: event.target.value || null, zoneIds: [] })}><option value="" disabled>Select checkpoint</option>{checkpoints.map((checkpoint) => <option key={checkpoint.id} value={checkpoint.id}>{zones.find((zone) => zone.id === checkpoint.zoneId)?.name ?? `Zone ${checkpoint.zone.toUpperCase()}`} · {checkpointDisplayName(checkpoint, zones)}</option>)}</select></label> : null}
+    {operator ? <label className={`${styles.field} ${styles.checkpointField}`}><span>Assigned checkpoint</span><select required value={form.checkpointId ?? ""} onChange={(event) => onChange({ ...form, checkpointId: event.target.value || null, zoneIds: [] })}><option value="" disabled>Select checkpoint</option>{checkpoints.map((checkpoint) => <option key={checkpoint.id} value={checkpoint.id}>{zones.find((zone) => zone.id === (checkpoint.zoneId ?? checkpoint.zone))?.name ?? `Zone ${(checkpoint.zoneId ?? checkpoint.zone).toUpperCase()}`} · {checkpointDisplayName(checkpoint, zones)}</option>)}</select></label> : null}
     {zoneAdmin ? <fieldset className={styles.zoneFieldset}>
       <legend>Assigned zones</legend>
       <div className={styles.zoneOptions}>{zones.map((zone, index) => <label key={zone.id} className={styles.zoneOption}>
@@ -112,18 +114,46 @@ function AccessFields({ form, onChange, checkpoints, zones, showEnabled = true, 
   );
 }
 
-export function CreateUserForm({ form, onChange, busy, onSubmit, onCancel, checkpoints, zones, restrictedToOperator = false, submitLabel }: FormProps & { onCancel: () => void; restrictedToOperator?: boolean; submitLabel?: string }) {
+export function CreateUserForm({ form, onChange, busy, onSubmit, onCancel, checkpoints, zones, mode, onModeChange, restrictedToOperator = false }: FormProps & { onCancel: () => void; mode: ManagedUserCreateMode; onModeChange: (mode: ManagedUserCreateMode) => void; restrictedToOperator?: boolean }) {
   return <form className={styles.form} aria-busy={busy} onSubmit={onSubmit}>
     <fieldset className={styles.fields} disabled={busy}>
+      <fieldset className={styles.creationMode}>
+        <legend>Account setup</legend>
+        <div className={styles.creationModeOptions}>
+          <label className={styles.creationModeOption} data-selected={mode === "password"}>
+            <input type="radio" name="managed-user-creation-mode" value="password" checked={mode === "password"} onChange={() => onModeChange("password")} />
+            <span><strong>Create with password</strong><small>Set Keycloak sign-in credentials now.</small></span>
+          </label>
+          <label className={styles.creationModeOption} data-selected={mode === "zoho"}>
+            <input type="radio" name="managed-user-creation-mode" value="zoho" checked={mode === "zoho"} onChange={() => { onChange({ ...form, password: "" }); onModeChange("zoho"); }} />
+            <span><strong>Invite with Zoho</strong><small>Send a one-time link to activate with Zoho.</small></span>
+          </label>
+        </div>
+      </fieldset>
       <div className={styles.creationGrid}>
         {restrictedToOperator ? <p className={styles.scopeHint}>{zones.length
-          ? `Invites an operator for your assigned zones (${zones.map((zone) => zone.name).join(", ")}). They can sign in with Zoho and scan only at the selected checkpoint.`
+          ? `Creates or invites an operator for your assigned zones (${zones.map((zone) => zone.name).join(", ")}). They can sign in and scan only at the selected checkpoint.`
           : "No zones are assigned to your account, so there are no checkpoints available. Ask a master admin to assign a zone first."}</p> : null}
-        <IdentityFields form={form} onChange={onChange} creating={false} requireProfile />
-        <AccessFields form={form} onChange={onChange} checkpoints={checkpoints} zones={zones} operatorOnly={restrictedToOperator} showEnabled={false} invitation />
-        <p className={styles.scopeHint}>An email invitation will be sent. The account stays disabled until the recipient accepts and signs in with Zoho.</p>
+        <IdentityFields form={form} onChange={onChange} creating={mode === "password"} requireProfile />
+        <AccessFields form={form} onChange={onChange} checkpoints={checkpoints} zones={zones} operatorOnly={restrictedToOperator} showEnabled={false} singleRole />
+        {mode === "password" ? <section className={styles.passwordSection} aria-label="Initial password">
+          <label className={styles.field}><span>Initial password</span><input required minLength={12} maxLength={128} type="password" autoComplete="new-password" value={form.password} placeholder="At least 12 characters" onChange={(event) => onChange({ ...form, password: event.target.value })} /></label>
+          <label className={styles.passwordToggle}>
+            <span className={styles.passwordToggleCopy}>
+              <strong>Temporary password</strong>
+              <small>On requires a password change at next sign-in. Off keeps the password permanent.</small>
+            </span>
+            <span className={styles.passwordToggleControl}>
+              <span aria-hidden="true">{form.temporaryPassword ? "On" : "Off"}</span>
+              <span className={styles.passwordToggleSwitch}>
+                <input type="checkbox" role="switch" aria-label="Temporary password" checked={form.temporaryPassword} onChange={(event) => onChange({ ...form, temporaryPassword: event.target.checked })} />
+                <span className={styles.passwordToggleTrack} aria-hidden="true" />
+              </span>
+            </span>
+          </label>
+        </section> : <p className={styles.scopeHint}>An email invitation will be sent. The account stays disabled until the recipient accepts and signs in with Zoho. No Keycloak password is created here; a master admin can set a temporary or permanent password after acceptance.</p>}
       </div>
-      <div className={styles.footer}><button className={styles.cancelButton} type="button" onClick={onCancel}>Cancel</button><button className={styles.submitButton} type="submit">{submitLabel ?? "Send invitation"}</button></div>
+      <div className={styles.footer}><button className={styles.cancelButton} type="button" onClick={onCancel}>Cancel</button><button className={styles.submitButton} type="submit">{mode === "password" ? "Create account" : "Send Zoho invitation"}</button></div>
     </fieldset>
   </form>;
 }

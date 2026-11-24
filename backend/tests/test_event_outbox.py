@@ -252,7 +252,7 @@ class EventOutboxTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(outbox, "MAX_REPLAY_BYTES", 1):
                 self.assertIsNone(await outbox.replay_events(db, 0, two))
 
-    async def test_temporal_start_retries_idempotently_with_original_deadline(self):
+    async def test_delayed_manual_review_start_waits_without_deadline(self):
         from temporalio.exceptions import WorkflowAlreadyStartedError
         from types import SimpleNamespace
         created = datetime.now(timezone.utc) - timedelta(hours=1)
@@ -263,7 +263,7 @@ class EventOutboxTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(outbox, "AsyncSessionLocal", self.sessions), \
              patch("temporal_worker.get_temporal_client", new=AsyncMock(return_value=client)):
             await outbox._deliver("workflow_start", {"workflow": "PermissionOverrideWorkflow", "workflowId": "override-delayed", "args": ["delayed"]})
-        self.assertEqual(client.start_workflow.await_args.kwargs["args"], ["delayed", (created + timedelta(minutes=10)).isoformat()])
+        self.assertEqual(client.start_workflow.await_args.kwargs["args"], ["delayed", None, "unlimited"])
         from temporalio.common import WorkflowIDReusePolicy
         self.assertEqual(client.start_workflow.await_args.kwargs["id_reuse_policy"], WorkflowIDReusePolicy.REJECT_DUPLICATE)
 

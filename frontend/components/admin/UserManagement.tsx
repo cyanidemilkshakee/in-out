@@ -2,13 +2,13 @@
 
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Ban, Check, ChevronRight, KeyRound, LoaderCircle, LockKeyhole, Mail, MapPin, Pencil, Plus, RotateCw, ScanLine, Search, ShieldCheck, Trash2, UserRound, UsersRound, X } from "lucide-react";
-import { createManagedUser, deleteManagedUser, endManagedUserSessions, getManagedUser, listManagedUsers, resetManagedUserPassword, resendManagedUserInvite, revokeManagedUserInvite, updateManagedUser, type ManagedUser } from "../../../services/keycloakUserService";
+import { createManagedUser, deleteManagedUser, endManagedUserSessions, getManagedUser, inviteManagedUser, listManagedUsers, resetManagedUserPassword, resendManagedUserInvite, revokeManagedUserInvite, updateManagedUser, type ManagedUser } from "../../../services/keycloakUserService";
 import { createCheckpoint as createCheckpointRecord, deleteCheckpoint as deleteCheckpointRecord, listCheckpoints, updateCheckpointName } from "../../../services/checkpointService";
 import { createZone, deleteZone, listZones, updateZoneName } from "../../../services/zoneService";
 import type { Checkpoint, OrganizationZone } from "../../../lib/types";
 import { checkpointDisplayName, stripZoneNameFromPersonName, stripZoneNamePrefix } from "../../../lib/facilityZones";
 import { DEFAULT_USER_MANAGEMENT_STEP_UP_MINUTES, USER_MANAGEMENT_STEP_UP_DURATIONS, formatStepUpCountdown, isStepUpDurationMinutes } from "../../../lib/userManagementStepUp";
-import { CreateUserForm, UserDetailsForm, type ManagedUserFormValue } from "./ManagedUserForm";
+import { CreateUserForm, UserDetailsForm, type ManagedUserCreateMode, type ManagedUserFormValue } from "./ManagedUserForm";
 import { StepUpDurationSelect } from "./StepUpDurationSelect";
 import { PASSWORD_MIN_LENGTH, PASSWORD_MAX_LENGTH } from "../../../lib/passwordLimits";
 import styles from "./UserManagement.module.css";
@@ -104,6 +104,7 @@ export function UserManagement({ isMasterAdmin, stepUpExpiresAt, stepUpDurationM
   const [zoneMessage, setZoneMessage] = useState<Message>(null);
   const [nameEdit, setNameEdit] = useState<NameEdit | null>(null);
   const [createForm, setCreateForm] = useState<ManagedUserFormValue>(emptyForm);
+  const [createMode, setCreateMode] = useState<ManagedUserCreateMode>("password");
   const [editForm, setEditForm] = useState<ManagedUserFormValue>(emptyForm);
   const [newPassword, setNewPassword] = useState("");
   const [temporaryPassword, setTemporaryPassword] = useState(true);
@@ -352,7 +353,7 @@ export function UserManagement({ isMasterAdmin, stepUpExpiresAt, stepUpDurationM
     event.preventDefault();
     if (!isMasterAdmin && (createForm.roles.length !== 1 || createForm.roles[0] !== "operator" || createForm.zoneIds.length > 0)) return;
     if (createForm.roles.length !== 1) {
-      setMessage({ kind: "error", text: "Choose one role before sending the invitation." });
+      setMessage({ kind: "error", text: "Choose one role before creating the account." });
       return;
     }
     if (!event.currentTarget.reportValidity() || !beginOperation("create")) return;
@@ -363,13 +364,18 @@ export function UserManagement({ isMasterAdmin, stepUpExpiresAt, stepUpDurationM
         ? zones.filter((zone) => zone.id === (assignedCheckpoint?.zoneId ?? assignedCheckpoint?.zone)).map((zone) => zone.name)
         : zones.filter((zone) => createForm.zoneIds.includes(zone.id)).map((zone) => zone.name);
       const cleanProfile = stripZoneNameFromPersonName(createForm.firstName, createForm.lastName, zoneNames);
-      const created = await createManagedUser({ ...createForm, ...cleanProfile });
+      const input = { ...createForm, ...cleanProfile };
+      const created = createMode === "password"
+        ? await createManagedUser(input)
+        : await inviteManagedUser(input);
       setUsers((current) => [created, ...current.filter((user) => user.id !== created.id)]);
       setAssignmentUsers((current) => [created, ...current.filter((user) => user.id !== created.id)]);
       setCreateForm(emptyForm);
       showUser(created);
       setEditForm(formForUser(created));
-      setMessage({ kind: "success", text: `Invitation sent to ${created.email}. The account remains disabled until it is accepted.` });
+      setMessage({ kind: "success", text: createMode === "password"
+        ? `Account created for ${created.email}.`
+        : `Invitation sent to ${created.email}. The account remains disabled until it is accepted.` });
     } catch (error) {
       const failure = error instanceof Error ? error.message : "Unable to create user.";
       try {
@@ -560,6 +566,7 @@ export function UserManagement({ isMasterAdmin, stepUpExpiresAt, stepUpDurationM
     setSelected(null);
     const context = { role, ...assignment };
     setCreateContext(context);
+    setCreateMode("password");
     setCreateForm({
       ...emptyForm,
       roles: [role],
@@ -596,6 +603,8 @@ export function UserManagement({ isMasterAdmin, stepUpExpiresAt, stepUpDurationM
     if (pending.current || securityPending.current) return;
     setShowCreate(false);
     setCreateContext(null);
+    setCreateForm(emptyForm);
+    setCreateMode("password");
     setMessage(null);
   }
 
@@ -666,13 +675,13 @@ export function UserManagement({ isMasterAdmin, stepUpExpiresAt, stepUpDurationM
       ? (() => { const checkpoint = checkpoints.find((item) => item.id === context.checkpointId); return checkpoint ? checkpointDisplayName(checkpoint, zones) : null; })()
       : context.zoneId ? zones.find((zone) => zone.id === context.zoneId)?.name : null;
     const Icon = role === "zone-admin" ? ShieldCheck : UserRound;
-    return <section className={styles.inlineCreateBox} aria-label={`Invite ${label}`}>
+    return <section className={styles.inlineCreateBox} aria-label={`${createMode === "password" ? "Create" : "Invite"} ${label}`}>
       <header className={styles.inlineCreateHeader}>
-        <div><span className={styles.creationFormIcon}><Icon size={19} aria-hidden="true" /></span><div><h5>Invite {label}</h5><p>{location ? `For ${location}` : "Send a one-time Zoho sign-in invitation"}</p></div></div>
-        <button className={styles.closeButton} type="button" aria-label={`Cancel inviting ${label}`} title="Cancel" disabled={busy} onClick={closeCreate}><X size={18} aria-hidden="true" /></button>
+        <div><span className={styles.creationFormIcon}><Icon size={19} aria-hidden="true" /></span><div><h5>{createMode === "password" ? "Create" : "Invite"} {label}</h5><p>{location ? `For ${location}` : createMode === "password" ? "Create an active Keycloak account" : "Send a one-time Zoho sign-in invitation"}</p></div></div>
+        <button className={styles.closeButton} type="button" aria-label={`Close ${createMode === "password" ? "create" : "invite"} ${label} form`} title="Cancel" disabled={busy} onClick={closeCreate}><X size={18} aria-hidden="true" /></button>
       </header>
       {message ? <p className={styles.statusMessage} data-kind={message.kind} role={message.kind === "error" ? "alert" : "status"}>{message.kind === "success" ? <Check size={18} aria-hidden="true" /> : null}{message.text}</p> : null}
-      <CreateUserForm form={createForm} onChange={setCreateForm} busy={busy} onSubmit={create} onCancel={closeCreate} checkpoints={checkpoints} zones={zones} restrictedToOperator={!isMasterAdmin} submitLabel="Send invitation" />
+      <CreateUserForm form={createForm} onChange={setCreateForm} busy={busy} onSubmit={create} onCancel={closeCreate} checkpoints={checkpoints} zones={zones} mode={createMode} onModeChange={setCreateMode} restrictedToOperator={!isMasterAdmin} />
     </section>;
   }
 
@@ -1041,9 +1050,18 @@ export function UserManagement({ isMasterAdmin, stepUpExpiresAt, stepUpDurationM
                     New password
                     <input required minLength={PASSWORD_MIN_LENGTH} maxLength={PASSWORD_MAX_LENGTH} type="password" autoComplete="new-password" disabled={busy} value={newPassword} onChange={(event) => setNewPassword(event.target.value)} placeholder="At least 12 characters" />
                   </label>
-                  <label className={styles.checkRow}>
-                    <input type="checkbox" checked={temporaryPassword} disabled={busy} onChange={(event) => setTemporaryPassword(event.target.checked)} />
-                    <span>Change at sign-in</span>
+                  <label className={styles.passwordToggle}>
+                    <span className={styles.passwordToggleCopy}>
+                      <strong>Temporary password</strong>
+                      <small>On requires a password change at next sign-in. Off keeps the password permanent.</small>
+                    </span>
+                    <span className={styles.passwordToggleControl}>
+                      <span aria-hidden="true">{temporaryPassword ? "On" : "Off"}</span>
+                      <span className={styles.passwordToggleSwitch}>
+                        <input type="checkbox" role="switch" aria-label="Temporary password" checked={temporaryPassword} disabled={busy} onChange={(event) => setTemporaryPassword(event.target.checked)} />
+                        <span className={styles.passwordToggleTrack} aria-hidden="true" />
+                      </span>
+                    </span>
                   </label>
                   <div className={styles.securityActionRow}>
                     <button className={styles.secondaryButton} type="submit" aria-label="Reset password" title={operation === "password" ? "Resetting…" : "Reset password"} disabled={busy || !newPassword.trim()}>

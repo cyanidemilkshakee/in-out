@@ -88,7 +88,7 @@ function AlertReviewCard({ alert, employeeStatus, onReview, onAcknowledge, hasEa
         <button type="button" className="alert-accept-button" disabled={disabled || busy !== null || hasEarlierUnreviewedAlert || warningLimitReached} onClick={() => void review("confirmed")}><Check size={15} aria-hidden="true" />{busy === "confirmed" ? "Accepting…" : "Accept"}</button>
         <button type="button" className="alert-excuse-button" disabled={disabled || busy !== null || hasEarlierUnreviewedAlert || warningLimitReached} onClick={() => void review("excused")}><X size={15} aria-hidden="true" />{busy === "excused" ? "Excusing…" : "Excuse"}</button>
       </div>
-      {hasEarlierUnreviewedAlert && <p className="alert-action-error" role="status">Review the earlier alert for this person first.</p>}
+      {hasEarlierUnreviewedAlert && <p className="alert-action-error" role="status">Review the earlier alert.</p>}
       {!hasEarlierUnreviewedAlert && warningLimitReached && <p className="alert-action-error" role="status">Reset confirmed warnings before reviewing another alert.</p>}
       {error && <p className="alert-action-error" role="status">{error}</p>}
     </div>}

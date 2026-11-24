@@ -1,11 +1,8 @@
 """
 PermissionOverrideWorkflow — Human-in-the-loop override approval.
 
-Lifecycle:
-  1. Started when POST /v1/permission-requests (type=manual_override) is received.
-  2. Waits up to 10 minutes for an `admin_decision` Signal.
-  3a. Signal received → observes an authenticated HTTP decision in the database.
-  3b. Timeout → denies only after the database's trusted deadline has elapsed.
+New reviews wait for an authenticated administrator decision without a deadline.
+Timed paths remain for replaying workflows started under the old policy.
 """
 from __future__ import annotations
 
@@ -35,9 +32,12 @@ class PermissionOverrideWorkflow:
         self._status: str = "pending"
 
     @workflow.run
-    async def run(self, request_id: str, deadline_at: str | None = None) -> str:
+    async def run(self, request_id: str, deadline_at: str | None = None,
+                  deadline_mode: str = "timed") -> str:
         if not workflow.patched("database-authoritative-approval-signals-v1"):
             return await self._legacy_notification_sequence(request_id)
+        if deadline_mode == "unlimited":
+            return await self._wait_for_decision(request_id)
         # An outbox retry can start late. Its trusted database deadline must
         # not become another full approval window after delivery recovers.
         deadline = (datetime.fromisoformat(deadline_at) if deadline_at is not None
@@ -69,8 +69,24 @@ class PermissionOverrideWorkflow:
             if status in {"approved", "denied"}:
                 self._status = "auto_denied" if timed_out and status == "denied" else status
                 return self._status
+            if timed_out and persisted.get("_manualDeadlineDisabled") is True:
+                return await self._wait_for_decision(request_id)
             if timed_out:
                 await workflow.sleep(timedelta(seconds=30))
+
+    async def _wait_for_decision(self, request_id: str) -> str:
+        while True:
+            await workflow.wait_condition(lambda: self._decision is not None)
+            notification, self._decision = self._decision, None
+            approved = notification.get("decision") == "approved"
+            persisted = await execute_approval_activity(approve_override if approved else deny_override,
+                args=([request_id, notification.get("admin_id", ""), notification.get("reason", "")]
+                    if approved else [request_id, notification.get("reason", "")]),
+                start_to_close_timeout=timedelta(seconds=60 if approved else 30), retry_policy=_RETRY)
+            status = persisted.get("status")
+            if status in {"approved", "denied"}:
+                self._status = status
+                return status
 
     async def _legacy_notification_sequence(self, request_id: str) -> str:
         """Keep old history commands while activities enforce database authority."""
@@ -81,6 +97,8 @@ class PermissionOverrideWorkflow:
             persisted = await execute_approval_activity(auto_deny_override, request_id,
                 start_to_close_timeout=timedelta(seconds=30), retry_policy=_RETRY)
             status = persisted.get("status") if isinstance(persisted, dict) else "pending"
+            if status == "pending" and isinstance(persisted, dict) and persisted.get("_manualDeadlineDisabled") is True:
+                return await self._wait_for_decision(request_id)
             self._status = "auto_denied" if status == "denied" else status
             return self._status
         notification = self._decision

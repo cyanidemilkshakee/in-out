@@ -9,7 +9,7 @@ import type { Person, PermissionRequest, RecordScanInput, ScanDecision, Terminal
 import { DataServiceError } from "../../../services/httpDataService";
 import { useDateTimeNow } from "../../hooks/useDateTimeNow";
 import { formatRequestDate } from "../admin/permissions/requestPresentation";
-import { checkpointDisplayName, facilityZoneLabel } from "../../../lib/facilityZones";
+import { checkpointDisplayName, facilityZoneLabel, stripZoneNamePrefix } from "../../../lib/facilityZones";
 import {
   cacheTerminalConfig,
   enqueueTerminalScan,
@@ -116,6 +116,8 @@ export function SecurityTerminal({
   const assignedZone = checkpoint
     ? checkpoint.zoneName ?? facilityZoneLabel(checkpoint.zoneId ?? checkpoint.zone)
     : "";
+  const assignedZoneId = checkpoint?.zoneId ?? checkpoint?.zone ?? "";
+  const operatorDisplayName = stripZoneNamePrefix(accountName, assignedZone ? [assignedZone] : []);
   // Only the live DataProvider snapshot creates a clock. Cached policy is evidence,
   // never a source for elapsed time after a browser reload.
   const replayClock = useMemo(() => sampleQueueServerClock(terminalReplayPolicy), [terminalReplayPolicy]);
@@ -150,13 +152,20 @@ export function SecurityTerminal({
     ? formatTerminalTime(adminAvailability.availableAt)
     : null;
   const offlineAdminNames = adminAvailability?.adminNames ?? [];
-  const zoneAdminLabel = offlineAdminNames.length === 1
-    ? `Zone admin ${offlineAdminNames[0]}`
-    : offlineAdminNames.length > 1
-      ? `Zone admins ${offlineAdminNames.join(", ")}`
-      : "Your zone admin";
+  const namedOfflineAdmins = [...new Set(offlineAdminNames
+    .map((name) => stripZoneNamePrefix(name, assignedZone ? [assignedZone] : []))
+    .filter(Boolean))];
+  const multipleOfflineAdmins = namedOfflineAdmins.length > 1;
+  const adminNameList = namedOfflineAdmins.length < 2
+    ? namedOfflineAdmins[0] ?? ""
+    : namedOfflineAdmins.length === 2
+      ? `${namedOfflineAdmins[0]} and ${namedOfflineAdmins[1]}`
+      : `${namedOfflineAdmins.slice(0, -1).join(", ")}, and ${namedOfflineAdmins[namedOfflineAdmins.length - 1]}`;
+  const zoneAdminLabel = assignedZone
+    ? `The ${assignedZone} administrator${multipleOfflineAdmins ? "s" : ""}`
+    : `Your zone administrator${multipleOfflineAdmins ? "s" : ""}`;
   const adminOfflineNotice = estimatedAdminReturn
-    ? `${zoneAdminLabel}${assignedZone ? ` for ${assignedZone}` : ""} ${offlineAdminNames.length > 1 ? "are" : "is"} offline. ${result === "pending" && !hasEntryRestriction ? "This permission may be picked up" : "Manual reviews may be picked up"} around ${estimatedAdminReturn}.`
+    ? `${zoneAdminLabel}${adminNameList ? ` (${adminNameList})` : ""} ${multipleOfflineAdmins ? "are" : "is"} offline. ${result === "pending" && !hasEntryRestriction ? "This permission may be picked up" : "Manual reviews may be picked up"} around ${estimatedAdminReturn}.`
     : null;
   const title = result === "recorded" ? "Previously recorded scan" : result === "scanning" ? "Checking access" : result === "queued" ? latestQueueHeld ? "Scan held for review" : "Scan queued for verification" : result === "pending" ? "Awaiting approval" : approvalAwaitingScan ? approvalExpired ? "Approval expired" : "Approval ready" : result === "approved" ? `${direction} allowed` : result === "denied" ? "Access denied" : "Ready to scan";
   const denialReason = decision?.event.reason?.trim();
@@ -402,7 +411,7 @@ export function SecurityTerminal({
       };
       const request = decision.subject ? await submitPermissionRequest({
         ...source, type: "manual_override", subjectId: decision.subject.id,
-        subjectName: decision.subject.name, requester: "Terminal Operator",
+        subjectName: decision.subject.name, requester: operatorDisplayName || "Terminal Operator",
         purpose: `Requested permission for denied ${decision.event.direction}`,
         requestedZones: terminalCheckpoints.filter((item) => item.id === decision.event.checkpointId).map((item) => item.zone),
         validFrom: new Date().toISOString(), validTo: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
@@ -457,7 +466,7 @@ export function SecurityTerminal({
               <summary aria-label="Account menu"><UserRound aria-hidden="true" /><ChevronDown aria-hidden="true" /></summary>
               <div className={styles.accountMenu}>
                 <div className={styles.accountIdentity}>
-                  <strong>{accountName || accountEmail || "Signed-in account"}</strong>
+                  <strong>{operatorDisplayName || accountEmail || "Signed-in account"}</strong>
                   {accountName && accountEmail && <span>{accountEmail}</span>}
                   <small>{accountRole}</small>
                 </div>
@@ -478,7 +487,7 @@ export function SecurityTerminal({
               <div><span>Checkpoint</span><strong>{checkpointDisplayName(checkpoint)}</strong></div>
             </div> : <strong className={styles.assignedCheckpoint}>{isLoading ? "Loading assignment…" : "No checkpoint assigned"}</strong>}
             {!checkpoint && !isLoading && <small>
-              No checkpoint is assigned to {accountName || accountEmail || "this account"}. Assignments are per signed-in account; ask an administrator to check this account in Manage users.
+              No checkpoint is assigned to {operatorDisplayName || accountEmail || "this account"}. Assignments are per signed-in account; ask an administrator to check this account in Manage users.
             </small>}
             {!checkpoint && <button type="button" className={styles.secondaryButton} onClick={() => void refresh()} disabled={!networkOnline || isLoading}>
               {isLoading ? "Refreshing…" : "Refresh assignment"}
@@ -508,7 +517,7 @@ export function SecurityTerminal({
                 <li key={visitor.id}>
                   <div className={styles.visitorRosterIdentity}>
                     <strong>{visitor.name}<span>{visitor.barcode}</span></strong>
-                    <small>{[visitor.company, visitor.host ? `Host: ${visitor.host}` : "", visitor.allowedZones.length ? `Zones: ${visitor.allowedZones.join(", ")}` : "No zones assigned", visitor.validFrom ? `From ${formatRequestDate(visitor.validFrom)}` : "", visitor.validTo ? `Until ${formatRequestDate(visitor.validTo)}` : "No expiry"].filter(Boolean).join(" · ")}</small>
+                    <small>{[visitor.company, visitor.host ? `Host: ${visitor.host}` : "", visitor.allowedZones.length ? `Zones: ${[...new Set(visitor.allowedZones.map((zoneId) => visitor.allowedZoneLabels?.[zoneId] ?? facilityZoneLabel(zoneId, assignedZone ? [{ id: assignedZoneId, name: assignedZone }] : [])))].join(", ")}` : "No zones assigned", visitor.validFrom ? `From ${formatRequestDate(visitor.validFrom)}` : "", visitor.validTo ? `Until ${formatRequestDate(visitor.validTo)}` : "No expiry"].filter(Boolean).join(" · ")}</small>
                   </div>
                   <span className={styles.visitorRosterStatus} data-status={visitor.status}>{VISITOR_STATUS_LABELS[visitor.status]}</span>
                 </li>

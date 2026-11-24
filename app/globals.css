@@ -595,7 +595,67 @@ html[data-admin-theme="dark"]:has(.role-security)::-webkit-scrollbar-thumb:hover
 }
 
 input:not([type="checkbox"]):not([type="radio"]):not(.admin-navigation-rail *):hover,
-select:not(.admin-navigation-rail *):hover,
 textarea:not(.admin-navigation-rail *):hover {
   border-color: var(--ui-border-hover) !important;
+}
+
+/* Shared treatment for single-choice dropdowns. Keep the native select so
+   keyboard, screen-reader, and mobile picker behavior remain available. */
+html body select:not([multiple]):is(:not([size]), [size="1"]) {
+  appearance: none;
+  min-width: 0;
+  min-height: 44px;
+  height: auto;
+  padding: 10px 40px 10px 12px;
+  border: 1px solid var(--admin-line, var(--border));
+  border-radius: 10px;
+  background-color: var(--admin-surface, var(--surface));
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2352605d' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 16px;
+  color: var(--ui-text-primary);
+  font-family: inherit;
+  font-size: 16px;
+  font-weight: var(--weight-medium);
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+html[data-admin-theme="dark"] body select:not([multiple]):is(:not([size]), [size="1"]) {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23b8ccc4' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  color-scheme: dark;
+}
+
+html body select:not([multiple]):is(:not([size]), [size="1"]):hover:not(:disabled) {
+  border-color: var(--ui-border-hover);
+}
+
+html body select:not([multiple]):is(:not([size]), [size="1"]):focus-visible {
+  border-color: var(--ui-text-info);
+  outline: 2px solid var(--ui-text-info);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-text-info) 12%, transparent);
+}
+
+html body select:not([multiple]):is(:not([size]), [size="1"])[aria-invalid="true"] {
+  border-color: var(--ui-text-danger);
+}
+
+html body select:not([multiple]):is(:not([size]), [size="1"]):disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+@media (forced-colors: active) {
+  html body select:not([multiple]):is(:not([size]), [size="1"]),
+  html[data-admin-theme="dark"] body select:not([multiple]):is(:not([size]), [size="1"]) {
+    appearance: auto;
+    background-image: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html body select:not([multiple]):is(:not([size]), [size="1"]) { transition: none; }
 }

@@ -161,7 +161,7 @@ docker compose up --build -d --wait python-api temporal-worker app kong
 
 **This replaces local InOut application records.** Do not run it against a shared or production environment. It uses a one-shot Docker container and a single database transaction to truncate **only the InOut `public` schema's application data**, keep `alembic_version`, and load the fixtures. It does not drop databases or volumes, change migrations, or clear the Keycloak schema or Temporal databases. If loading fails, the app-data transaction rolls back. Always run the final `docker compose up` command even if the seed command fails, so the API, worker, app, and gateway are restored. After a successful seed, verify in the app that the 75 visitor approvals remain pending after Temporal starts.
 
-The full fixture contains **5 zones**, **4 checkpoints per zone**, **7 real Keycloak operator accounts per zone** (35 total), one zone administrator per zone, one demo master administrator, **500 employees**, **500 visitors**, **500 hardware assets**, several thousand movement scans, permissions, visitor and manual-review queues, alert examples, audit history, and presence state. Each zone has 100 employees, 100 visitors, and 100 hardware records. Employees include active, restricted, and inactive examples with zone-wide and checkpoint-limited permissions; visitor data covers approved, pending, denied, expired, and currently-overstayed visits. Each checkpoint has at least one operator account assigned to it. Demo zone administrators start offline so operator status indicators can be exercised.
+The full fixture contains **5 zones**, **4 checkpoints per zone**, **7 real Keycloak operator accounts per zone** (35 total), one zone administrator per zone, one demo master administrator, **500 employees**, **500 visitors**, **500 hardware assets**, several thousand movement scans, permissions, visitor and manual-review queues, alert examples, audit history, and presence state. Each zone has 100 employees, 100 visitors, and 100 hardware records. Employees include active, restricted, and inactive examples with zone-wide and checkpoint-limited permissions; visitor data covers approved, pending, denied, expired, and currently-overstayed visits. Current-day attendance is included so the scheduled attendance rule does not flag the whole demo roster, and seeded continuous-presence and checkpoint-rate alerts carry matching state and scan data. Each checkpoint has at least one operator account assigned to it. Demo zone administrators start offline so operator status indicators can be exercised.
 
 The loader creates or refreshes only its marked `demo-*` users in the existing `inout` Keycloak realm. It does not delete your existing Keycloak users. Demo IDs use the `demo-` prefix and barcodes use `DEMO-`. Login credentials are written to the gitignored file `.local-test-accounts/full-demo-accounts.csv`; treat it as secret and share it only with the people testing locally. The accounts are `demo-master-admin`, `demo-zone-a-admin` through `demo-zone-e-admin`, and `demo-operator-{a..e}-{01..07}`. The seed service authenticates with `KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME` and `KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD` from `.env`. The seed command does not print passwords.
 
@@ -250,6 +250,8 @@ Host-facing ports bind to loopback in the `1001–1011` block. Container-side li
 | Prometheus | 1010 | Prometheus 1036 |
 | Container-only services | — | Kong status 1017; PostgreSQL 1020; Redis 1021; Temporal 1024–1034 |
 
+Prometheus loads the Kong monitoring rules in [infrastructure/observability/alerts.yml](infrastructure/observability/alerts.yml). When the observability profile is running, inspect their current state at `http://localhost:1010/alerts`. External notification routing is intentionally not configured; application alerts remain available in the admin Alert Command Center.
+
 # Configuration
 ## Environment variables
 
@@ -276,7 +278,7 @@ Host-facing ports bind to loopback in the `1001–1011` block. Container-side li
 | `INOUT_APP_URL`, `INVITE_TTL_SECONDS` | Public origin used in invitation links and their expiry; defaults to `http://app.localhost:1008` and 900 seconds |
 | `KEYCLOAK_VERSION`, `KEYCLOAK_PORT` | Server image pin and local identity-provider port |
 | `KEYCLOAK_ADMIN_PORT` | Loopback administration gateway; default `1009`, starts with the default Compose stack |
-| `TEMPORAL_UI_HOST_PORT`, `PROMETHEUS_PORT` | Optional observability host ports; Temporal UI uses the observability profile, while Prometheus is available on the local stack |
+| `TEMPORAL_UI_HOST_PORT`, `PROMETHEUS_PORT` | Optional host ports for Temporal UI and Prometheus; both services require the observability profile |
 | `KEYCLOAK_ISSUER`, `KEYCLOAK_ISSUER_PUBLIC`, `KEYCLOAK_JWKS_BASE`, `KEYCLOAK_AUDIENCE` | Container token issuer values (derived from `KEYCLOAK_PUBLIC_URL`), internal JWKS address, and required API audience |
 | `KEYCLOAK_SMTP_*` | SMTP host, port, permitted sender, auth and TLS settings. Python API uses these for invitation mail; `npm run keycloak:recovery:apply` applies them to Keycloak recovery email settings when that feature is used. SMTP credentials must come from the mail provider |
 | `KEYCLOAK_JWKS_CACHE_TTL` | Signing-key cache lifetime; default 300 seconds |

@@ -4,6 +4,17 @@
 .creationGrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; align-items: start; }
 .creationGrid > .section:nth-of-type(2) { padding-left: 24px; border-left: 1px solid var(--admin-line); }
 .scopeHint { grid-column: 1 / -1; margin: 0; color: var(--ui-text-secondary); font-size: 15px; line-height: 1.45; }
+.creationMode { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.creationMode legend { margin-bottom: 2px; padding: 0; font-size: 16px; font-weight: var(--weight-bold); }
+.creationModeOptions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.creationModeOption { display: flex; align-items: flex-start; gap: 10px; min-width: 0; min-height: 64px; box-sizing: border-box; padding: 12px; border: 1px solid var(--admin-line); border-radius: 11px; background: var(--admin-surface); cursor: pointer; transition: border-color 150ms ease, background-color 150ms ease; }
+.creationModeOption > input { flex: 0 0 18px; width: 18px; height: 18px; margin: 3px 0 0; accent-color: var(--admin-text); }
+.creationModeOption > span { display: grid; gap: 3px; min-width: 0; }
+.creationModeOption strong { font-size: 16px; line-height: 1.35; }
+.creationModeOption small { color: var(--ui-text-secondary); font-size: 14px; line-height: 1.4; }
+.creationModeOption[data-selected="true"] { border-color: color-mix(in srgb, var(--admin-text) 48%, var(--admin-line)); background: var(--admin-surface-strong); }
+.creationModeOption:hover { border-color: var(--ui-border-hover); }
+.creationModeOption:has(input:focus-visible) { outline: 2px solid var(--ui-text-info); outline-offset: 3px; }
 .section { display: grid; align-content: start; gap: 16px; min-width: 0; }
 .twoColumn { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .field { display: grid; align-content: start; min-width: 0; gap: 7px; font-size: 16px; }
@@ -57,6 +68,21 @@
 .passwordInput button:hover { color: var(--ui-text-primary); }
 .passwordSection > .field { grid-column: 1 / -1; }
 .passwordSection > .toggle { margin: 0; }
+.passwordToggle { display: flex; grid-column: 1 / -1; align-items: center; justify-content: space-between; gap: 16px; min-width: 0; min-height: 48px; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--admin-line); border-radius: 10px; background: var(--admin-surface); cursor: pointer; transition: border-color 150ms ease; }
+.passwordToggle:hover { border-color: var(--ui-border-hover); }
+.passwordToggleCopy { display: grid; gap: 2px; min-width: 0; }
+.passwordToggleCopy strong { color: var(--ui-text-primary); font-size: 15px; line-height: 1.35; }
+.passwordToggleCopy small { color: var(--ui-text-secondary); font-size: 14px; line-height: 1.4; }
+.passwordToggleControl { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 9px; color: var(--ui-text-secondary); font-size: 14px; font-weight: var(--weight-semibold); }
+.passwordToggleSwitch { position: relative; display: inline-flex; flex: 0 0 42px; width: 42px; height: 24px; }
+.passwordToggleSwitch input { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.passwordToggleTrack { position: absolute; inset: 0; border: 1px solid var(--admin-line); border-radius: 999px; background: var(--admin-surface-strong); pointer-events: none; transition: border-color 150ms ease, background-color 150ms ease; }
+.passwordToggleTrack::before { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: var(--ui-text-secondary); content: ""; transition: background-color 150ms ease, transform 150ms ease; }
+.passwordToggleSwitch input:checked + .passwordToggleTrack { border-color: var(--admin-text); background: var(--admin-text); }
+.passwordToggleSwitch input:checked + .passwordToggleTrack::before { transform: translateX(18px); background: var(--ui-text-inverse); }
+.passwordToggleSwitch input:focus-visible + .passwordToggleTrack { outline: 2px solid var(--ui-text-info); outline-offset: 3px; }
+.passwordToggleSwitch input:disabled { cursor: wait; }
+.passwordToggle:has(input:disabled) { cursor: wait; opacity: .6; }
 .footer { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 10px; padding-top: 20px; border-top: 1px solid var(--admin-line); }
 .cancelButton, .submitButton { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 10px 17px; border: 1px solid transparent; border-radius: 10px; font: inherit; font-size: 16px; font-weight: var(--weight-bold); line-height: 1.4; cursor: pointer; transition: border-color 150ms ease, background 150ms ease; }
 .cancelButton { background: transparent; color: var(--ui-text-primary); }
@@ -70,6 +96,7 @@
 @container managed-user-form (max-width: 620px) {
   .creationGrid { grid-template-columns: minmax(0, 1fr); gap: 22px; }
   .creationGrid > .section:nth-of-type(2) { padding: 22px 0 0; border-left: 0; border-top: 1px solid var(--admin-line); }
+  .creationModeOptions { grid-template-columns: minmax(0, 1fr); }
   .accessFieldsRow { grid-template-columns: minmax(0, 1fr); }
   .creationGrid .roles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

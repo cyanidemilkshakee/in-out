@@ -78,6 +78,15 @@
   box-shadow: 0 0 0 3px rgba(11, 99, 229, 0.34);
 }
 
+.role-admin .select-control,
+.role-admin .select-control:hover,
+.role-admin .select-control:focus-within {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
 .role-admin .metric {
   position: relative;
   min-height: 108px;
@@ -4097,15 +4106,29 @@ html[data-admin-theme="dark"] .role-admin .admin-theme-toggle:hover {
 
 .role-admin .dashboard-breakdown-title {
   position: absolute;
-  top: calc(100% + 40px);
+  top: calc(100% + 20px);
   left: 50%;
+  width: max(100%, 320px);
   color: var(--ui-text-primary);
   font-size: var(--type-24);
   font-weight: var(--weight-bold);
   letter-spacing: 1px;
+  text-align: center;
   text-transform: uppercase;
   transform: translateX(-50%);
-  white-space: nowrap;
+}
+
+.role-admin .dashboard-breakdown-zones {
+  max-height: 4.5em;
+  margin-top: 6px;
+  overflow-y: auto;
+  color: var(--ui-text-secondary);
+  font-size: var(--type-18);
+  font-weight: var(--weight-semibold);
+  letter-spacing: normal;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  text-transform: none;
 }
 
 .role-admin .dashboard-scroll-indicator {
@@ -5107,7 +5130,13 @@ html[data-admin-theme="dark"] .role-admin .admin-theme-toggle:hover {
     max-width: 360px !important;
     height: auto;
     aspect-ratio: 1;
-    margin: 0 0 42px !important;
+    margin: 0 0 120px !important;
+  }
+
+  .role-admin .dashboard-breakdown-title {
+    top: calc(100% + 10px);
+    width: 100%;
+    font-size: clamp(15px, 3vw, 24px);
   }
 
 .facility-zone-list {

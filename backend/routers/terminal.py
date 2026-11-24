@@ -175,6 +175,9 @@ async def get_terminal_bundle(
     checkpoint_zone = checkpoint_record.zone_id if checkpoint_record and checkpoint_record.active else None
     if checkpoint_zone is None:
         checkpoint_zone_name = None
+    zone_name_by_id = dict((await db.execute(
+        select(OrganizationZone.id, OrganizationZone.name)
+    )).all())
 
     async def fetch_hardware_assets() -> list[dict[str, Any]]:
         if checkpoint_zone is None:
@@ -320,6 +323,7 @@ async def get_terminal_bundle(
             "host": metadata.get("host") if isinstance(metadata.get("host"), str) else "",
             "company": metadata.get("company") if isinstance(metadata.get("company"), str) else "",
             "allowedZones": zones,
+            "allowedZoneLabels": {zone: zone_name_by_id[zone] for zone in dict.fromkeys(zones) if zone in zone_name_by_id},
             "allowedCheckpoints": checkpoint_scope,
             "validFrom": valid_from if isinstance(valid_from, str) else "",
             "validTo": valid_to if isinstance(valid_to, str) else "",

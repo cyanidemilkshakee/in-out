@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 import time
 from urllib.parse import quote
@@ -83,6 +84,43 @@ class PasswordResetRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     password: str = Field(min_length=12, max_length=128)
     temporary: bool = True
+
+    @field_validator("password")
+    @classmethod
+    def valid_password(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Password must contain a non-whitespace character")
+        return value
+
+
+class CreateUserRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
+    first_name: str = Field(min_length=1, max_length=100, alias="firstName")
+    last_name: str = Field(min_length=1, max_length=100, alias="lastName")
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=12, max_length=128)
+    temporary_password: bool = Field(True, alias="temporaryPassword")
+    roles: list[Literal["zone-admin", "operator"]] = Field(min_length=1, max_length=1)
+    checkpoint_id: CheckpointId | None = Field(None, alias="checkpointId")
+    zone_ids: list[str] = Field(default_factory=list, alias="zoneIds", max_length=100)
+
+    @field_validator("email")
+    @classmethod
+    def valid_email(cls, value: str) -> str:
+        value = value.strip().casefold()
+        if (len(value) > 254 or value.count("@") != 1 or value.startswith("@") or
+                value.endswith("@") or "." not in value.rsplit("@", 1)[1]):
+            raise ValueError("Enter a valid email address")
+        return value
+
+    @field_validator("first_name", "last_name")
+    @classmethod
+    def trim_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Name is required")
+        return value
 
     @field_validator("password")
     @classmethod
@@ -337,11 +375,121 @@ async def get_user(user_id: str, token: str = Depends(_admin_context), db: Async
         can_manage_user(has_master_admin_role(actor), roles), zone_ids)
 
 
-@router.post("/users", status_code=410)
-async def create_user(token: str = Depends(_admin_context), actor: dict = Depends(verify_admin_request)) -> dict[str, Any]:
-    if not has_master_admin_role(actor):
-        raise HTTPException(403, "Only a master-admin can create or invite application users")
-    raise HTTPException(410, "Password-based account creation is disabled. Send an invitation instead.")
+async def _find_exact_user(token: str, field: Literal["username", "email"], value: str) -> dict[str, Any] | None:
+    response = await _request(token, "GET", f"users?{field}={quote(value, safe='')}&exact=true&first=0&max=2")
+    users = response.json()
+    if not isinstance(users, list):
+        raise HTTPException(502, "Keycloak returned an invalid user search response")
+    matches = [user for user in users if isinstance(user, dict) and isinstance(user.get("id"), str) and
+               isinstance(user.get(field), str) and user[field].casefold() == value.casefold()]
+    if len(matches) > 1:
+        raise HTTPException(409, f"More than one Keycloak account uses this {field}. Resolve the duplicate before creating another.")
+    return matches[0] if matches else None
+
+
+@router.post("/users", status_code=201)
+async def create_user(payload: CreateUserRequest, token: str = Depends(_admin_context),
+    db: AsyncSession = Depends(get_db), actor: dict = Depends(verify_admin_request)) -> dict[str, Any]:
+    master_admin = has_master_admin_role(actor)
+    role = payload.roles[0]
+    if not master_admin and role != "operator":
+        raise HTTPException(403, "Only a master-admin can create zone-admin accounts")
+
+    if role == "operator":
+        if not payload.checkpoint_id:
+            raise HTTPException(422, "Assign a checkpoint before creating an operator")
+        if payload.zone_ids:
+            raise HTTPException(422, "Operator accounts use a checkpoint, not administrator zones")
+        await require_checkpoint_scope(db, actor, payload.checkpoint_id)
+        checkpoint_id = payload.checkpoint_id
+        zone_ids: list[str] = []
+    else:
+        if payload.checkpoint_id:
+            raise HTTPException(422, "Zone-admin accounts use assigned zones, not an operator checkpoint")
+        if not payload.zone_ids:
+            raise HTTPException(422, "Assign at least one zone before creating a zone admin")
+        from access_validation import validate_registered_zones
+        zone_ids = await validate_registered_zones(db, payload.zone_ids)
+        checkpoint_id = None
+
+    for identifier in sorted({payload.username.casefold(), payload.email}):
+        await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))"),
+            {"identity": "keycloak-user-create:" + identifier})
+    existing_username, existing_email = await asyncio.gather(
+        _find_exact_user(token, "username", payload.username),
+        _find_exact_user(token, "email", payload.email),
+    )
+    if existing_username or existing_email:
+        raise HTTPException(409, "An account already exists with this username or email address")
+
+    creation = await _request(token, "POST", "users", {
+        "username": payload.username,
+        "firstName": payload.first_name,
+        "lastName": payload.last_name,
+        "email": payload.email,
+        "enabled": False,
+        "emailVerified": False,
+        "credentials": [{
+            "type": "password",
+            "value": payload.password,
+            "temporary": payload.temporary_password,
+        }],
+    })
+    location = creation.headers.get("Location", "")
+    user_id = location.rstrip("/").rsplit("/", 1)[-1]
+    if not user_id:
+        raise HTTPException(502, "Keycloak created a disabled account but did not return its ID. Inspect it before retrying.")
+
+    identity = "browser:" + user_id
+    roles: list[str] = []
+    saved: dict[str, Any] = {}
+    try:
+        roles = await _replace_roles(token, user_id, [role])
+        if checkpoint_id:
+            await set_checkpoint_assignment(db, identity, checkpoint_id, actor["sub"])
+            await enqueue_checkpoint_assignment(db, identity)
+        if zone_ids:
+            await _replace_zone_assignments(db, user_id, zone_ids, actor["sub"])
+        await enqueue_changed(db)
+
+        saved_response = await _request(token, "GET", f"users/{quote(user_id, safe='')}")
+        saved = saved_response.json()
+        if not isinstance(saved, dict) or saved.get("id") != user_id:
+            raise HTTPException(502, "Keycloak returned an invalid created account")
+        await _request(token, "PUT", f"users/{quote(user_id, safe='')}", {**saved, "enabled": True})
+        saved = (await _request(token, "GET", f"users/{quote(user_id, safe='')}")).json()
+        if not isinstance(saved, dict) or saved.get("enabled") is not True:
+            raise HTTPException(502, "Keycloak did not enable the created account")
+
+        now = datetime.now(timezone.utc)
+        db.add(AuditEvent(id=str(uuid.uuid4()), created_at=now, data={
+            "category": "account_management", "action": "created_password_account",
+            "actorId": actor["sub"], "userId": user_id, "username": payload.username,
+            "email": payload.email, "role": role, "checkpointId": checkpoint_id,
+            "zoneIds": zone_ids, "temporaryPassword": payload.temporary_password,
+            "createdAt": now.isoformat(),
+        }))
+        await db.commit()
+    except Exception as error:
+        await db.rollback()
+        cleanup_failed = False
+        try:
+            await _request(token, "DELETE", f"users/{quote(user_id, safe='')}")
+        except Exception:
+            cleanup_failed = True
+            logger.exception("Failed to remove incomplete Keycloak account %s", user_id)
+            try:
+                current = (await _request(token, "GET", f"users/{quote(user_id, safe='')}")).json()
+                if isinstance(current, dict):
+                    await _request(token, "PUT", f"users/{quote(user_id, safe='')}", {**current, "enabled": False})
+            except Exception:
+                logger.exception("Failed to disable incomplete Keycloak account %s", user_id)
+        if cleanup_failed:
+            raise HTTPException(503, "Account creation was incomplete. The account was disabled where possible; inspect it before retrying.") from error
+        raise _recovered_failure(error, "The account changes were rolled back. Retry after confirming the directory state.") from error
+
+    return _user_summary(saved, roles, checkpoint_id,
+        can_manage_user(master_admin, roles), zone_ids if role == "zone-admin" else [])
 
 @router.patch("/users/{user_id}")
 async def update_user(user_id: str, payload: UserUpdateRequest, token: str = Depends(_admin_context),

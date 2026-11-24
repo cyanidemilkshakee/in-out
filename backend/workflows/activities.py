@@ -64,7 +64,12 @@ async def deny_override(request_id: str, reason: str) -> dict:
 @activity.defn
 async def auto_deny_override(request_id: str) -> Any:
     # Any preserves decoding of null results recorded by older worker builds.
-    return await _expire_request(request_id)
+    result = await _expire_request(request_id)
+    # A workflow started with the former deadline must switch to waiting for
+    # an explicit decision once its already-recorded timer has fired.
+    if isinstance(result, dict) and result.get("status") == "pending":
+        return {**result, "_manualDeadlineDisabled": True}
+    return result
 
 
 @activity.defn

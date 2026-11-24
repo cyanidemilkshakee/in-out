@@ -3,7 +3,6 @@
 import { Check, Clock3, MapPin, X } from "lucide-react";
 import type { PermissionRequest } from "../../../../lib/types";
 import { MANUAL_REVIEW_DURATIONS } from "../../../../lib/manualReviewDuration";
-import { ManualReviewCountdown } from "../../ManualReviewCountdown";
 import { formatRequestDate } from "./requestPresentation";
 import styles from "./ManualReviewCard.module.css";
 
@@ -67,7 +66,6 @@ export function ManualReviewCard({
           <time className={styles.date} dateTime={request.createdAt}>
             {formatRequestDate(request.createdAt)}
           </time>
-          {pending ? <ManualReviewCountdown createdAt={request.createdAt} /> : null}
         </div>
       </header>
       {operatorNote ? (

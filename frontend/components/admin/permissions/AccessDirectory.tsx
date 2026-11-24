@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, type ReactNode } from "react";
-import { ChevronRight, Package, Search, ShieldAlert, SlidersHorizontal, UserRound, UsersRound, X } from "lucide-react";
+import { ChevronRight, Package, Search, ShieldAlert, UserRound, UsersRound, X } from "lucide-react";
 import type { AccessPermission, Checkpoint, HardwareAsset } from "../../../../lib/types";
 import { facilityZoneLabel } from "../../../../lib/facilityZones";
 import { useAdminRole } from "../../../context/AdminRoleContext";
@@ -54,7 +54,7 @@ export function AccessDirectory({ rows, hardwareAssets, checkpoints = [], tab, o
       </div>
       <div className={styles.directoryFilters}>
         <div className={styles.directorySearch}><Search size={17} aria-hidden="true" /><input type="search" value={search} onChange={(event) => onSearchChange(event.target.value)} placeholder={`Find ${tab === "people" ? "a person" : "an asset"}…`} aria-label={`Search ${tab === "people" ? "people" : "hardware"} permissions`} />{search && <button type="button" aria-label="Clear search" onClick={() => onSearchChange("")}><X size={15} /></button>}</div>
-        <label className={styles.stateFilter}><SlidersHorizontal size={16} aria-hidden="true" /><select value={stateFilter} onChange={(event) => onStateFilterChange(event.target.value)} aria-label="Access state"><option value="all">All states</option><option value="active">Active</option><option value="pending_approval">Pending approval</option><option value="restricted">Restricted</option><option value="revoked">Revoked</option><option value="expired">Expired</option></select></label>
+        <label className={styles.stateFilter}><select value={stateFilter} onChange={(event) => onStateFilterChange(event.target.value)} aria-label="Access state"><option value="all">All states</option><option value="active">Active</option><option value="pending_approval">Pending approval</option><option value="restricted">Restricted</option><option value="revoked">Revoked</option><option value="expired">Expired</option></select></label>
       </div>
       <div className={`${styles.directoryList} scrollable-content`}>
         {isLoading && !total ? <p className={styles.directoryEmpty} role="status">Loading access permissions…</p> : error && !total ? <p className={styles.directoryEmpty}>Access permissions are unavailable. Use Retry above.</p> : !rows.length ? <div className={styles.directoryEmpty}><span className={styles.emptyIcon} aria-hidden="true"><Search size={24} strokeWidth={1.5} /></span><strong>{total ? "No matching permissions" : "Your directory starts here"}</strong><span>{total ? "Try another name, barcode, or access state." : "Registered subjects and granted permissions will appear here."}</span>{(search || stateFilter !== "all") && <button type="button" className={styles.contextLink} onClick={() => { onSearchChange(""); onStateFilterChange("all"); }}>Clear filters</button>}</div> : rows.map((permission) => {
@@ -94,18 +94,18 @@ export function AccessDirectory({ rows, hardwareAssets, checkpoints = [], tab, o
                     <div className={styles.directoryNameLine}><h3>{permission.subjectName}</h3><span className={styles.accessState} data-state={displayState}><span aria-hidden="true" />{displayState === "pending_approval" ? "Pending" : displayState.charAt(0).toUpperCase() + displayState.slice(1)}</span></div>
                     {(permission.barcode || asset?.barcode) && <span className={styles.subjectBarcode}>Barcode: {permission.barcode || asset?.barcode}</span>}
                     <span className={styles.subjectType}>{permission.subjectType === "employee" ? "Employee" : permission.subjectType === "visitor" ? "Visitor" : "Hardware"}</span>
-                    <div className={styles.subjectScope} aria-label="Checkpoint access">
-                      <span className={styles.scopeLabel}>Checkpoints</span>
-                      {sortedCheckpointGroups.length
-                        ? <div className={styles.scopeZoneGroups}>{sortedCheckpointGroups.map((group) => <div className={styles.scopeZoneGroup} key={group.zone}><strong>{group.zone}</strong><div className={styles.scopeTags}>{group.labels.map(({ id, label }) => <span className={styles.scopeTag} key={id}>{label}</span>)}</div></div>)}</div>
-                        : <span className={styles.scopeEmpty}>{isZoneAdmin ? "No active checkpoints assigned" : "No checkpoints assigned"}</span>}
-                    </div>
                   </div>
                 </div>
                 {action === "Review permission"
                   ? <button type="button" disabled={busy} data-action="grant" className={styles.entryAction} onClick={() => onReviewRequest(permission)}>Review permission<ChevronRight size={14} /></button>
                   : <button type="button" disabled={busy} data-action="grant" className={styles.entryAction} onClick={() => onManageAccess(permission)}>Manage<ChevronRight size={14} /></button>}
               </header>
+              <div className={styles.subjectScope} aria-label="Checkpoint access">
+                <span className={styles.scopeLabel}>Checkpoints</span>
+                {sortedCheckpointGroups.length
+                  ? <div className={styles.scopeZoneGroups}>{sortedCheckpointGroups.map((group) => <div className={styles.scopeZoneGroup} key={group.zone}><strong>{group.zone}</strong><div className={styles.scopeTags}>{group.labels.map(({ id, label }) => <span className={styles.scopeTag} key={id}>{label}</span>)}</div></div>)}</div>
+                  : <span className={styles.scopeEmpty}>{isZoneAdmin ? "No active checkpoints assigned" : "No checkpoints assigned"}</span>}
+              </div>
               <div className={styles.directoryDetails}>
                 {permission.subjectType === "hardware" && <p className={styles.directoryCustodian}><UserRound size={15} aria-hidden="true" /><span>Custodian · {asset?.assignedEmployeeName || "Unassigned"}</span></p>}
                 <div className={styles.validWindow}><div><span>Access</span><strong>{permission.validFrom ? formatRequestDate(permission.validFrom) : "Immediately"}</strong></div><div><span>Expires</span><strong>{permission.validTo ? formatRequestDate(permission.validTo) : "No expiry"}</strong></div></div>

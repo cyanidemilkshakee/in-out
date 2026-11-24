@@ -71,6 +71,13 @@ export function getManagedUser(userId: string) {
 }
 
 export function createManagedUser(input: Record<string, unknown>) {
+  const { username, email, firstName, lastName, password, temporaryPassword, roles, checkpointId, zoneIds } = input;
+  return request<ManagedUser>("POST", { action: "createUser", input: {
+    username, email, firstName, lastName, password, temporaryPassword, roles, checkpointId, zoneIds,
+  } });
+}
+
+export function inviteManagedUser(input: Record<string, unknown>) {
   const { email, firstName, lastName, roles, checkpointId, zoneIds } = input;
   const roleList = Array.isArray(roles) ? roles : [];
   const role = roleList.includes("zone-admin") ? "zone-admin" : "operator";

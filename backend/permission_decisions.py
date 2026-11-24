@@ -332,23 +332,10 @@ async def apply_permission_decision(db, request_id, decision, actor, reason, *, 
     kind = data.get("type")
     status = data.get("status")
     # Workflow signals are notifications, not administrative authority. Only
-    # an authenticated HTTP decision may complete a pending approval. A worker
-    # may expire a manual review at its server-recorded deadline; visitor
-    # approvals stay pending until an administrator responds.
+    # an authenticated HTTP decision may complete a pending approval. Workflow
+    # activities only observe decisions, including legacy timeout activities.
     if from_activity and status == "pending":
-        if not expire_only:
-            return {"request": data, "movement": None}
-        # Visitor approvals remain pending until an administrator decides;
-        # manual override reviews retain their bounded response window.
-        timeout = MANUAL_REVIEW_TIMEOUT_MINUTES if kind == "manual_override" else None
-        created_at = req.created_at
-        if created_at is not None and created_at.tzinfo is None:
-            created_at = created_at.replace(tzinfo=timezone.utc)
-        now = datetime.now(timezone.utc)
-        if timeout is None or created_at is None or now < created_at + timedelta(minutes=timeout):
-            return {"request": data, "movement": None}
-        decision, actor = "denied", "system"
-        reason = "No administrator responded before the approval deadline."
+        return {"request": data, "movement": None}
     duration = None
     if kind == "manual_override":
         # Validate authorized decisions before mutations and their idempotent
@@ -371,26 +358,6 @@ async def apply_permission_decision(db, request_id, decision, actor, reason, *, 
     if kind not in {"manual_override", "visitor", "zone_access", "hardware_custody"}:
         raise HTTPException(422, "Unsupported permission request type")
     now = datetime.now(timezone.utc)
-    if kind == "manual_override" and status == "pending":
-        created_at = req.created_at
-        if created_at is None:
-            try:
-                created_at = datetime.fromisoformat(str(data.get("createdAt", "")).replace("Z", "+00:00"))
-            except ValueError:
-                created_at = None
-        if created_at is not None and created_at.tzinfo is None:
-            created_at = created_at.replace(tzinfo=timezone.utc)
-        expired = (
-            created_at is None
-            or created_at > now
-            or now >= created_at + timedelta(minutes=MANUAL_REVIEW_TIMEOUT_MINUTES)
-        )
-        if expired:
-            # Expire in the same transaction even if Temporal failed to start
-            # or its timeout activity is delayed.
-            decision = "denied"
-            actor = "system"
-            reason = "Manual review timed out before an administrator decided."
     if kind == "manual_override" and decision == "approved":
         data["validFrom"] = now.isoformat()
         data["validTo"] = (now + timedelta(minutes=duration)).isoformat()

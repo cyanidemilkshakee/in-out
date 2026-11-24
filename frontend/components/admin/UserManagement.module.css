@@ -234,8 +234,21 @@
 .field select option { background: var(--admin-bg); color: var(--ui-text-primary); }
 .field input:hover:not(:disabled) { border-color: var(--ui-border-hover); }
 .field input:user-invalid { outline: 1px solid var(--ui-text-danger); }
-.checkRow { display: flex; align-items: flex-start; gap: 9px; font-size: 16px; line-height: 1.4; }
-.checkRow input { flex: 0 0 18px; width: 18px; height: 18px; margin: 3px 0 0; accent-color: var(--admin-text); }
+.passwordToggle { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-width: 0; min-height: 48px; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--admin-line); border-radius: 10px; background: var(--user-inset); cursor: pointer; transition: border-color 150ms ease; }
+.passwordToggle:hover { border-color: var(--ui-border-hover); }
+.passwordToggleCopy { display: grid; gap: 2px; min-width: 0; }
+.passwordToggleCopy strong { color: var(--ui-text-primary); font-size: 15px; line-height: 1.35; }
+.passwordToggleCopy small { color: var(--ui-text-secondary); font-size: 14px; line-height: 1.4; }
+.passwordToggleControl { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 9px; color: var(--ui-text-secondary); font-size: 14px; font-weight: 600; }
+.passwordToggleSwitch { position: relative; display: inline-flex; flex: 0 0 42px; width: 42px; height: 24px; }
+.passwordToggleSwitch input { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.passwordToggleTrack { position: absolute; inset: 0; border: 1px solid var(--admin-line); border-radius: 999px; background: var(--admin-surface-strong); pointer-events: none; transition: border-color 150ms ease, background-color 150ms ease; }
+.passwordToggleTrack::before { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: var(--ui-text-secondary); content: ""; transition: background-color 150ms ease, transform 150ms ease; }
+.passwordToggleSwitch input:checked + .passwordToggleTrack { border-color: var(--admin-text); background: var(--admin-text); }
+.passwordToggleSwitch input:checked + .passwordToggleTrack::before { transform: translateX(18px); background: var(--ui-text-inverse); }
+.passwordToggleSwitch input:focus-visible + .passwordToggleTrack { outline: 2px solid var(--ui-text-info); outline-offset: 3px; }
+.passwordToggleSwitch input:disabled { cursor: wait; }
+.passwordToggle:has(input:disabled) { cursor: wait; opacity: .6; }
 .emptyState { display: grid; justify-items: center; gap: 8px; padding: 36px 20px; color: var(--ui-text-secondary); font-size: 16px; line-height: 1.5; text-align: center; }
 .emptyState h3, .emptyState strong { margin: 0; color: var(--ui-text-primary); font-size: 20px; font-weight: 700; line-height: 1.35; }
 .emptyState p { max-width: 360px; margin: 0; }

@@ -4,6 +4,8 @@ import uuid
 
 from facility_zones import normalize_facility_document
 
+# Freshness limit when creating a review, and timer length for replaying old
+# workflow histories. Submitted reviews no longer expire.
 MANUAL_REVIEW_TIMEOUT_MINUTES = 10
 
 _METADATA_ACCESS_FIELDS = ("status", "allowedZones", "allowedCheckpoints", "allowedZone", "validFrom", "validTo", "validUntil",

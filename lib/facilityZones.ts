@@ -55,17 +55,38 @@ export function facilityZoneLabel(
     ?? `Zone ${id.toUpperCase()}`;
 }
 
-/** Remove a zone label accidentally included at the start of a checkpoint or account name. */
+/** Remove repeated zone labels accidentally included at the start or end of a checkpoint or account name. */
 export function stripZoneNamePrefix(value: string, zoneNames: readonly string[]): string {
-  const name = value.trim();
+  let name = value.trim();
   const prefixes = [...new Set(zoneNames.map((zone) => zone.trim()).filter(Boolean))]
     .sort((left, right) => right.length - left.length);
-  for (const zone of prefixes) {
-    if (name.slice(0, zone.length).toLocaleLowerCase() !== zone.toLocaleLowerCase()) continue;
-    const remainder = name.slice(zone.length);
-    if (!remainder || !/^[\s·•:|/–—-]/u.test(remainder)) continue;
-    const cleaned = remainder.replace(/^[\s·•:|/–—-]+/u, "").trim();
-    if (cleaned) return cleaned;
+  let stripped = true;
+  while (stripped) {
+    stripped = false;
+    for (const zone of prefixes) {
+      if (name.slice(0, zone.length).toLocaleLowerCase() === zone.toLocaleLowerCase()) {
+        const remainder = name.slice(zone.length);
+        if (remainder && /^[\s·•:|/–—-]/u.test(remainder)) {
+          const cleaned = remainder.replace(/^[\s·•:|/–—-]+/u, "").trim();
+          if (cleaned && cleaned !== name) {
+            name = cleaned;
+            stripped = true;
+            break;
+          }
+        }
+      }
+      if (name.slice(-zone.length).toLocaleLowerCase() === zone.toLocaleLowerCase()) {
+        const prefix = name.slice(0, -zone.length);
+        if (prefix && /[\s·•:|/–—-]$/u.test(prefix)) {
+          const cleaned = prefix.replace(/[\s·•:|/–—-]+$/u, "").trim();
+          if (cleaned && cleaned !== name) {
+            name = cleaned;
+            stripped = true;
+            break;
+          }
+        }
+      }
+    }
   }
   return name;
 }

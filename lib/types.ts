@@ -343,6 +343,7 @@ export type TerminalVisitor = {
   host?: string;
   company?: string;
   allowedZones: string[];
+  allowedZoneLabels?: Record<string, string>;
   allowedCheckpoints?: string[];
   validFrom?: string;
   validTo?: string;

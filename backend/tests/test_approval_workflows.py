@@ -23,6 +23,39 @@ class ApprovalWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.version.start()
         self.addCleanup(self.version.stop)
 
+    async def test_manual_review_waits_without_deadline_and_ignores_uncommitted_signal(self):
+        instance = PermissionOverrideWorkflow()
+        await instance.admin_decision("approved", "forged", "Notification only")
+        async def notify_if_needed(*args, **kwargs):
+            if instance._decision is None:
+                await instance.admin_decision("denied", "admin", "Verified denial")
+        with patch("temporalio.workflow.wait_condition", new=AsyncMock(side_effect=notify_if_needed)) as wait, \
+             patch("temporalio.workflow.execute_activity", new=AsyncMock(side_effect=[{"status": "pending"}, {"status": "denied"}])) as execute:
+            self.assertEqual(await instance.run("request", None, "unlimited"), "denied")
+        self.assertEqual(wait.await_count, 2)
+        self.assertTrue(all("timeout" not in call.kwargs for call in wait.await_args_list))
+        self.assertIs(execute.await_args_list[0].args[0], approve_override)
+        self.assertIs(execute.await_args_list[1].args[0], deny_override)
+
+    async def test_existing_manual_review_timer_transitions_to_unlimited_wait(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                instance = PermissionOverrideWorkflow()
+                async def signal(*args, **kwargs):
+                    await instance.admin_decision("approved", "admin", "Checked")
+                async def wait_for_signal(*args, **kwargs):
+                    if legacy and "timeout" in kwargs:
+                        raise asyncio.TimeoutError
+                    await signal()
+                with patch("temporalio.workflow.patched", return_value=not legacy), \
+                     patch("temporalio.workflow.wait_condition", new=AsyncMock(side_effect=wait_for_signal)) as wait, \
+                     patch("temporalio.workflow.execute_activity", new=AsyncMock(side_effect=[
+                         {"status": "pending", "_manualDeadlineDisabled": True}, {"status": "approved"}])) as execute:
+                    self.assertEqual(await instance.run("request", "2026-10-09T00:00:00+00:00"), "approved")
+                self.assertNotIn("timeout", wait.await_args_list[-1].kwargs)
+                self.assertIs(execute.await_args_list[0].args[0], auto_deny_override)
+                self.assertIs(execute.await_args_list[1].args[0], approve_override)
+
     async def test_manual_and_visitor_signals_approve_the_original_request(self):
         for workflow_class, activity, timeout in ((PermissionOverrideWorkflow, approve_override, 10), (VisitorApprovalWorkflow, approve_visitor, 30)):
             with self.subTest(workflow=workflow_class.__name__):

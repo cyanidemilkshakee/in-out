@@ -6,7 +6,6 @@ import type { MovementEvent, PermissionRequest } from "../../../lib/types";
 import styles from "./SecurityTerminal.module.css";
 import { formatRequestDate } from "../admin/permissions/requestPresentation";
 import { useDateTimeNow } from "../../hooks/useDateTimeNow";
-import { ManualReviewCountdown } from "../ManualReviewCountdown";
 
 export function formatTerminalTime(timestamp?: string, fallback?: string) {
   const date = timestamp ? new Date(timestamp) : null;
@@ -79,7 +78,6 @@ export function TerminalActivity({ movements, requests }: { movements: MovementE
                   <td><span className={styles.direction} data-direction={request.direction}>{request.direction === "exit" ? <ArrowUpRight /> : <ArrowDownLeft />}{request.direction === "exit" ? "Exit" : "Entry"}</span></td>
                   <td className={styles.reviewStatus}>
                     <Status status={expired ? "denied" : request.status}>{label}</Status>
-                    {manualApproval && request.status === "pending" ? <ManualReviewCountdown createdAt={request.createdAt} /> : null}
                   </td>
                   <td className={styles.time}>{formatTerminalTime(request.createdAt)}</td>
                 </tr>;
@@ -148,7 +146,6 @@ export function TerminalNotifications({
                 </div>
                 <strong>{request.subjectName || "Unregistered barcode"}<span>{request.barcode}</span></strong>
                 {note ? <span className={styles.pendingNote}>{note}</span> : null}
-                {request.type === "manual_override" && request.status === "pending" ? <ManualReviewCountdown createdAt={request.createdAt} /> : null}
               </div>
             </div>
             {hasDecision && <button className={styles.notificationDismiss} type="button" disabled={dismissingId !== null}

@@ -24,7 +24,11 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from event_outbox import enqueue_changed, enqueue_workflow_start
-from rule_engine import default_alert_rules, evaluate_visitor_permission_overstay_rules
+from rule_engine import (
+    default_alert_rules,
+    evaluate_no_break_rules,
+    evaluate_visitor_permission_overstay_rules,
+)
 from seed import seed_reference_rows
 from terminal_assignments import enqueue_checkpoint_assignment
 
@@ -36,15 +40,22 @@ KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD = os.getenv("KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD
 CREDENTIALS_PATH = Path(os.getenv("DEMO_CREDENTIALS_PATH", "/output/full-demo-accounts.csv"))
 
 ZONE_SPECS = (
-    ("a", "Zone A"),
-    ("b", "Zone B"),
-    ("c", "Zone C"),
-    ("d", "Zone D"),
+    ("a", "North Campus"),
+    ("b", "East Campus"),
+    ("c", "South Campus"),
+    ("d", "West Campus"),
     ("e", "Central Campus"),
 )
+LEGACY_ZONE_NAMES = {
+    "a": "Zone A",
+    "b": "Zone B",
+    "c": "Zone C",
+    "d": "Zone D",
+    "e": "Central Campus",
+}
 CHECKPOINT_SPECS = (
-    (1, "front_gate", True, "Front Gate"),
-    (2, "back_gate", False, "Back Gate"),
+    (1, "front_gate", True, "Main Entrance"),
+    (2, "back_gate", False, "Service Entrance"),
     (3, "custom", False, "Staff Entrance"),
     (4, "custom", False, "Loading Bay"),
 )
@@ -74,6 +85,7 @@ VISITOR_PURPOSES = (
     "Contractor work", "Candidate interview", "Safety audit", "Client demonstration",
 )
 APP_ROLES = frozenset({"master-admin", "zone-admin", "operator"})
+FACILITY_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 
 
 def as_iso(value: datetime | None) -> str | None:
@@ -162,6 +174,36 @@ def movement_row(event: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def attendance_entry_time(now: datetime, ordinal: int) -> datetime:
+    """Place synthetic employee attendance within today's local workday."""
+    local_now = now.astimezone(FACILITY_TIMEZONE)
+    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    latest_entry = local_now - timedelta(minutes=45)
+    workday_start = day_start + timedelta(hours=8)
+    # Before the normal workday begins, spread the fixture over the part of
+    # today that has elapsed. Keeping entries 45 minutes behind now prevents
+    # them from contaminating the separately seeded live alert examples.
+    window_start = workday_start if latest_entry >= workday_start + timedelta(minutes=30) else day_start + timedelta(minutes=1)
+    if latest_entry <= window_start:
+        earliest_today = day_start + timedelta(minutes=1)
+        if earliest_today < local_now:
+            return earliest_today.astimezone(timezone.utc)
+        return (local_now - timedelta(seconds=1)).astimezone(timezone.utc)
+    span_seconds = int((latest_entry - window_start).total_seconds())
+    fraction = ((ordinal * 73) % 997) / 996
+    return (window_start + timedelta(seconds=int(span_seconds * fraction))).astimezone(timezone.utc)
+
+
+def attendance_exit_time(now: datetime, entry_at: datetime) -> datetime:
+    """Keep an outside employee's sample shift entirely in the past."""
+    latest_exit = now - timedelta(minutes=30)
+    if latest_exit <= entry_at:
+        latest_exit = now - timedelta(minutes=1)
+    if latest_exit <= entry_at:
+        latest_exit = entry_at + timedelta(seconds=1)
+    return min(entry_at + timedelta(hours=8), latest_exit)
+
+
 async def _kc_request(client: httpx.AsyncClient, method: str, path: str, **kwargs):
     response = await client.request(method, path, **kwargs)
     if response.is_error:
@@ -182,6 +224,7 @@ async def _keycloak_user(client: httpx.AsyncClient, username: str) -> dict[str, 
 async def ensure_demo_account(
     client: httpx.AsyncClient, role_reps: dict[str, dict[str, Any]], *, username: str, role: str,
     first_name: str, last_name: str, email: str, zone_id: str = "", checkpoint_id: str = "",
+    legacy_profiles: tuple[tuple[str, str], ...] = (),
 ) -> dict[str, str]:
     current = await _keycloak_user(client, username)
     attributes = {
@@ -209,7 +252,12 @@ async def ensure_demo_account(
             and current.get("lastName") == last_name
             and email.endswith("@example.test")
         )
-        if not (marked_demo_user or exact_demo_profile):
+        legacy_demo_profile = (
+            current.get("email") == email
+            and (current.get("firstName"), current.get("lastName")) in legacy_profiles
+            and email.endswith("@example.test")
+        )
+        if not (marked_demo_user or exact_demo_profile or legacy_demo_profile):
             raise RuntimeError(f"Refusing to overwrite Keycloak account {username!r}: it does not match the generated demo profile")
         await _kc_request(client, "PUT", f"/admin/realms/inout/users/{quote(current['id'], safe='')}", json=body)
         user_id = current["id"]
@@ -260,30 +308,37 @@ async def provision_keycloak_identities() -> dict[str, Any]:
         for role in APP_ROLES:
             role_reps[role] = (await _kc_request(client, "GET", f"/admin/realms/inout/roles/{quote(role, safe='')}")).json()
 
+        master_first_name, master_last_name = display_name(50).split(" ", 1)
         master = await ensure_demo_account(client, role_reps, username="demo-master-admin", role="master-admin",
-            first_name="Demo", last_name="Master Admin", email="demo-master-admin@example.test")
+            first_name=master_first_name, last_name=master_last_name, email="demo-master-admin@example.test",
+            legacy_profiles=(("Demo", "Master Admin"),))
         identities["masterAdmin"] = {key: master[key] for key in ("id", "username", "role")}
         accounts.append(master)
 
         for zone_index, (zone_id, zone_name) in enumerate(ZONE_SPECS):
-            zone_label = zone_id.upper()
+            admin_first_name, admin_last_name = display_name(40 + zone_index).split(" ", 1)
             admin = await ensure_demo_account(client, role_reps,
                 username=f"demo-zone-{zone_id}-admin", role="zone-admin",
-                first_name=zone_name, last_name="Zone Administrator",
-                email=f"demo-zone-{zone_id}-admin@example.test", zone_id=zone_id)
-            identities["zoneAdmins"].append({key: admin[key] for key in ("id", "username", "role", "zoneId")})
+                first_name=admin_first_name, last_name=admin_last_name,
+                email=f"demo-zone-{zone_id}-admin@example.test", zone_id=zone_id,
+                legacy_profiles=((LEGACY_ZONE_NAMES[zone_id], "Zone Administrator"),))
+            identities["zoneAdmins"].append({key: admin[key] for key in ("id", "username", "role", "zoneId")} | {
+                "name": f"{admin_first_name} {admin_last_name}"})
             accounts.append(admin)
 
             for operator_number in range(1, 8):
                 checkpoint_number = (operator_number - 1) % 4 + 1
                 checkpoint_id = f"{zone_id}-{checkpoint_number}"
                 display_number = zone_index * 7 + operator_number
+                operator_first_name, operator_last_name = display_name(display_number - 1).split(" ", 1)
                 operator = await ensure_demo_account(client, role_reps,
                     username=f"demo-operator-{zone_id}-{operator_number:02d}", role="operator",
-                    first_name="Demo", last_name=f"Operator {display_number:02d}",
+                    first_name=operator_first_name, last_name=operator_last_name,
                     email=f"demo-operator-{zone_id}-{operator_number:02d}@example.test",
-                    zone_id=zone_id, checkpoint_id=checkpoint_id)
-                identities["operators"].append({key: operator[key] for key in ("id", "username", "role", "zoneId", "checkpointId")})
+                    zone_id=zone_id, checkpoint_id=checkpoint_id,
+                    legacy_profiles=(("Demo", f"Operator {display_number:02d}"),))
+                identities["operators"].append({key: operator[key] for key in ("id", "username", "role", "zoneId", "checkpointId")} | {
+                    "name": f"{operator_first_name} {operator_last_name}"})
                 accounts.append(operator)
 
     CREDENTIALS_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -351,17 +406,19 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
     zone_assignment_rows = []
     admin_profile_rows = []
     operator_assignment_rows = []
-    for zone_id, zone_name in ZONE_SPECS:
+    for zone_index, (zone_id, zone_name) in enumerate(ZONE_SPECS):
         admin = zone_admins[zone_id]
+        admin_name = display_name(40 + zone_index)
         zone_assignment_rows.append({"admin_subject": admin["id"], "zone_id": zone_id,
             "assigned_by": identities["masterAdmin"]["id"]})
         admin_profile_rows.append({"id": str(uuid.uuid5(uuid.NAMESPACE_URL, "inout-demo-profile:" + admin["id"])),
-            "keycloak_subject": admin["id"], "name": f"{zone_name} Zone Administrator",
-            "nickname": f"{zone_name.split()[0]} Admin", "email": f"demo-zone-{zone_id}-admin@example.test",
+            "keycloak_subject": admin["id"], "name": admin_name,
+            "nickname": admin_name.split()[0], "email": f"demo-zone-{zone_id}-admin@example.test",
             "avatar_data_url": "", "offline_until": now + timedelta(hours=2), "settings": "{}", "created_at": now})
     master = identities["masterAdmin"]
+    master_name = display_name(50)
     admin_profile_rows.append({"id": str(uuid.uuid5(uuid.NAMESPACE_URL, "inout-demo-profile:" + master["id"])),
-        "keycloak_subject": master["id"], "name": "Demo Master Administrator", "nickname": "Master Admin",
+        "keycloak_subject": master["id"], "name": master_name, "nickname": master_name.split()[0],
         "email": "demo-master-admin@example.test", "avatar_data_url": "", "offline_until": None,
         "settings": "{}", "created_at": now})
 
@@ -381,6 +438,8 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
     permissions: list[dict[str, Any]] = []
     presence: list[dict[str, Any]] = []
     employees: list[dict[str, Any]] = []
+    attendance_entry_by_employee: dict[str, datetime] = {}
+    hardware_presence_by_employee: dict[str, dict[str, Any]] = {}
     hardware_by_employee: dict[str, dict[str, Any]] = {}
     visitors: list[dict[str, Any]] = []
     visitor_requests: list[dict[str, Any]] = []
@@ -401,6 +460,10 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
         assigned = operators_by_checkpoint[checkpoint_id]
         return "browser:" + assigned[ordinal % len(assigned)]["id"]
 
+    def operator_name(checkpoint_id: str, ordinal: int = 0) -> str:
+        assigned = operators_by_checkpoint[checkpoint_id]
+        return str(assigned[ordinal % len(assigned)].get("name") or "Checkpoint operator")
+
     # 500 employees: 100 anchored in each zone. Some receive adjacent-zone or
     # all-zone grants; others are restricted to one or two explicit gates.
     for zone_index, (zone_id, zone_name) in enumerate(ZONE_SPECS):
@@ -412,6 +475,8 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
             name = display_name(number - 1)
             status = "active" if offset < 10 or offset >= 20 else ("restricted" if offset < 15 else "inactive")
             inside = offset < 10
+            attendance_entry = attendance_entry_time(now, number)
+            attendance_entry_by_employee[subject_id] = attendance_entry
             if offset >= 90:
                 allowed_zones = [value for value, _ in ZONE_SPECS]
             elif offset >= 70:
@@ -444,16 +509,17 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
             people.append({"subject_id": subject_id, "data": json_text(employee)})
             grant = {"id": f"demo-permission-employee-{number:04d}", "subjectId": subject_id,
                 "subjectName": name, "subjectType": "employee", "assignment": "Employee",
-                "state": "active" if status == "active" else "restricted", "zones": allowed_zones,
+                "state": ("active" if status == "active" else
+                    "revoked" if status == "inactive" else "restricted"), "zones": allowed_zones,
                 "validFrom": employee["validFrom"], "validTo": "", "source": "seed"}
             if explicit_checkpoints is not None:
                 grant["checkpoints"] = explicit_checkpoints
             permissions.append({"id": grant["id"], "subject_id": subject_id, "data": json_text(grant)})
             presence.append({"subject_id": subject_id, "state": "inside" if inside else "outside",
                 "entry_building_id": zone_id if inside else None,
-                "last_scan_timestamp": now - timedelta(days=1) if inside else now - timedelta(days=1),
-                "entry_started_at": now - timedelta(days=1) if inside else None,
-                "alerted_valid_to": None})
+                "last_scan_timestamp": attendance_entry,
+                "entry_started_at": attendance_entry if inside else None,
+                "no_break_alerted_interval": 0, "alerted_valid_to": None})
             if offset % 10 == 0:
                 rule_assignment_rows.append({"subject_id": subject_id,
                     "rule_ids": json_text(["rule-no-break", "rule-irregularity"]),
@@ -475,6 +541,7 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
             allowed_checkpoints = list(assigned_employee["allowedCheckpoints"]) if assigned_employee and assigned_employee.get("allowedCheckpoints") else None
             inside = bool(assigned_employee and assigned_employee["inside"] and status == "active")
             created_at = now - timedelta(days=30 + number % 180)
+            asset_entry = attendance_entry_by_employee.get(assigned_employee["id"]) if inside else None
             asset = {
                 "id": subject_id, "barcode": barcode, "type": "hardware", "name": f"{label} {number:04d}",
                 "category": category, "owner": assigned_employee["name"] if assigned_employee else "Unassigned",
@@ -491,15 +558,19 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
             hardware_assets.append({"subject_id": subject_id, "data": json_text(asset)})
             grant = {"id": f"demo-permission-hardware-{number:04d}", "subjectId": subject_id,
                 "subjectName": asset["name"], "subjectType": "hardware", "assignment": "Hardware",
-                "state": "active" if status == "active" else "restricted", "zones": allowed_zones,
+                "state": ("active" if status == "active" else
+                    "revoked" if status == "retired" else "restricted"), "zones": allowed_zones,
                 "validFrom": "", "validTo": "", "source": "seed"}
             if allowed_checkpoints is not None:
                 grant["checkpoints"] = allowed_checkpoints
             permissions.append({"id": grant["id"], "subject_id": subject_id, "data": json_text(grant)})
-            presence.append({"subject_id": subject_id, "state": "inside" if inside else "outside",
+            asset_presence = {"subject_id": subject_id, "state": "inside" if inside else "outside",
                 "entry_building_id": zone_id if inside else None,
-                "last_scan_timestamp": now - timedelta(days=1) if inside else now - timedelta(days=1),
-                "entry_started_at": now - timedelta(days=1) if inside else None, "alerted_valid_to": None})
+                "last_scan_timestamp": asset_entry,
+                "entry_started_at": asset_entry, "no_break_alerted_interval": 0, "alerted_valid_to": None}
+            presence.append(asset_presence)
+            if assigned_employee is not None:
+                hardware_presence_by_employee[assigned_employee["id"]] = asset_presence
 
     for event_number, employee in enumerate(employees, start=1):
         zone_id = employee["allowedZones"][0]
@@ -514,7 +585,13 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
         base = now - timedelta(days=45) + timedelta(seconds=event_number * 11)
         second = now - timedelta(days=30) + timedelta(minutes=event_number)
         third = now - timedelta(days=14) + timedelta(minutes=event_number * 2)
-        recent = now - timedelta(days=1) + timedelta(minutes=event_number)
+        recent = attendance_entry_by_employee[employee["id"]]
+        recent_exit = attendance_exit_time(now, recent)
+        if recent_exit <= recent:
+            # The entry helper leaves at least 45 minutes for the simulated
+            # shift to progress, but retain a safe one-minute pair at day edges.
+            recent = now - timedelta(minutes=2)
+            recent_exit = now - timedelta(minutes=1)
         is_active = employee["status"] == "active"
         is_inside = employee["inside"]
         history = [
@@ -531,11 +608,11 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
         ]
         if is_active:
             history.append((recent, "entry", "approved", entry_checkpoint, None, "-"))
-            if is_inside:
+            if is_inside and recent + timedelta(minutes=2) <= now:
                 history.append((recent + timedelta(minutes=2), "entry", "denied", entry_checkpoint,
                     "already_inside", "Already inside"))
-            else:
-                history.append((recent + timedelta(hours=8), "exit", "approved", exit_checkpoint, None, "-"))
+            elif not is_inside:
+                history.append((recent_exit, "exit", "approved", exit_checkpoint, None, "-"))
         else:
             denial = "Employee access restricted" if employee["status"] == "restricted" else "Employee access inactive"
             denial_code = "access_restricted" if employee["status"] == "restricted" else "employee_inactive"
@@ -553,7 +630,16 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
             add_movement(event)
         # Leave the latest successful attendance timestamp authoritative.
         employee_presence = next(row for row in presence if row["subject_id"] == employee["id"])
-        employee_presence["last_scan_timestamp"] = recent if is_active else third + timedelta(hours=9)
+        employee_presence["last_scan_timestamp"] = (
+            recent if is_inside else recent_exit if is_active else third + timedelta(hours=9))
+        hardware_presence = hardware_presence_by_employee.get(employee["id"])
+        if hardware_presence is not None:
+            hardware_presence.update({
+                "state": employee_presence["state"],
+                "entry_building_id": employee_presence["entry_building_id"],
+                "last_scan_timestamp": employee_presence["last_scan_timestamp"],
+                "entry_started_at": employee_presence["entry_started_at"],
+            })
 
     # Fifty recent denied attempts (10 per zone) create real scan-burst input
     # without changing the inside/outside snapshots of the already-present staff.
@@ -572,6 +658,24 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
             add_movement(event)
             burst_source_by_zone[zone_id] = event
 
+    # Add ten recent restricted/inactive attempts per zone. Together with the
+    # ten burst scans above, these make the seeded denial-rate alert reflect
+    # real movement rows at the same checkpoint.
+    for zone_id, zone_name in ZONE_SPECS:
+        local_employees = [row for row in employees if row["allowedZones"][0] == zone_id]
+        cp = checkpoint_by_id[f"{zone_id}-1"]
+        for attempt, employee in enumerate(local_employees[10:20], start=1):
+            happened_at = now - timedelta(minutes=attempt + 2)
+            restricted = employee["status"] == "restricted"
+            denial_code = "access_restricted" if restricted else "employee_inactive"
+            reason = "Employee access restricted" if restricted else "Employee access inactive"
+            event = make_scan(event_id=f"DEMO-DENIAL-RATE-{zone_id.upper()}-{attempt:02d}",
+                subject_id=employee["id"], subject_name=employee["name"], subject_type="employee",
+                barcode=employee["barcode"], checkpoint=cp, zone_name=zone_name, direction="entry",
+                result="denied", reason=reason, happened_at=happened_at,
+                operator_identity=operator_identity(cp["id"], attempt), denial_code=denial_code)
+            add_movement(event)
+
     # Add an explicit cross-zone attempt for a present employee in every zone.
     # It is denied and does not modify presence, while giving alert/audit pages
     # a realistic cross-building example.
@@ -581,13 +685,41 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
         other_zone = ZONE_SPECS[(zone_index + 1) % len(ZONE_SPECS)][0]
         cp = checkpoint_by_id[f"{other_zone}-1"]
         event_id = f"DEMO-CROSS-ZONE-{zone_id.upper()}"
+        inside_since = attendance_entry_by_employee[employee["id"]]
+        happened_at = max(now - timedelta(hours=2), inside_since + timedelta(minutes=2))
         event = make_scan(event_id=event_id, subject_id=employee["id"], subject_name=employee["name"],
             subject_type="employee", barcode=employee["barcode"], checkpoint=cp,
             zone_name=zone_names[other_zone], direction="entry", result="denied",
-            reason="Exit the current zone before entering another zone", happened_at=now - timedelta(hours=2),
+            reason="Exit the current zone before entering another zone", happened_at=happened_at,
             operator_identity=operator_identity(cp["id"]), denial_code="cross_building_access")
         add_movement(event)
         cross_zone_events.append((zone_id, employee, event))
+
+    # Persist any continuous-presence alerts already due for the seeded live
+    # employees, and advance the same per-visit marker the scheduled evaluator
+    # uses so its first run does not recreate them.
+    employee_rule_assignments = {
+        row["subject_id"]: json.loads(row["rule_ids"]) for row in rule_assignment_rows
+    }
+    employee_visits = []
+    for employee in employees:
+        if not employee["inside"]:
+            continue
+        zone_id = employee["allowedZones"][0]
+        state = next(row for row in presence if row["subject_id"] == employee["id"])
+        employee_visits.append({"subjectId": employee["id"], "subjectType": "employee",
+            "subjectName": employee["name"], "barcode": employee["barcode"], "state": "inside",
+            "buildingId": zone_id, "buildingName": zone_names[zone_id],
+            "entryStartedAt": state["entry_started_at"],
+            "noBreakAlertedInterval": state["no_break_alerted_interval"]})
+    for alert in evaluate_no_break_rules(default_alert_rules(), employee_visits, now=now,
+            rule_assignments=employee_rule_assignments):
+        state = next(row for row in presence if row["subject_id"] == alert["subjectId"])
+        state["no_break_alerted_interval"] = alert["intervalIndex"]
+        zone_id = state["entry_building_id"]
+        data = {**alert, "zoneId": zone_id, "checkpointId": f"{zone_id}-1", "createdAt": now.isoformat()}
+        alert_rows.append({"id": data["id"], "source_event_id": None, "created_at": now,
+            "data": json_text(data)})
 
     # 500 visitors (100 per zone): active visits, pending approvals, denied and
     # expired passes, plus one current overstay per zone for alert evaluation.
@@ -607,7 +739,8 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
             pending = 55 <= offset < 70
             denied = 70 <= offset < 85
             status = "pre_approved" if approved else "pending_approval" if pending else "restricted" if denied else "expired"
-            permission_state = "active" if approved else "pending_approval" if pending else "restricted"
+            permission_state = ("active" if approved else "pending_approval" if pending else
+                "restricted" if denied else "expired")
             if overstay:
                 valid_from = now - timedelta(days=2)
                 valid_to = now - timedelta(minutes=30 + offset)
@@ -649,7 +782,7 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
             if overstay:
                 presence.append({"subject_id": subject_id, "state": "inside", "entry_building_id": zone_id,
                     "last_scan_timestamp": entry_at, "entry_started_at": entry_at,
-                    "alerted_valid_to": valid_to})
+                    "no_break_alerted_interval": 0, "alerted_valid_to": valid_to})
                 overstay_visits.append({"subjectId": subject_id, "subjectType": "visitor", "state": "inside",
                     "subjectName": name, "barcode": barcode, "buildingId": zone_id, "buildingName": zone_name,
                     "entryStartedAt": entry_at, "permissionValidTo": visitor["validTo"],
@@ -657,7 +790,7 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
             else:
                 presence.append({"subject_id": subject_id, "state": "outside", "entry_building_id": None,
                     "last_scan_timestamp": entry_at + timedelta(hours=6) if approved else created_at,
-                    "entry_started_at": None, "alerted_valid_to": None})
+                    "entry_started_at": None, "no_break_alerted_interval": 0, "alerted_valid_to": None})
 
             request_id = f"REQ-DEMO-VIS-{number:04d}"
             request_status = "approved" if approved else "pending" if pending else "denied"
@@ -720,7 +853,7 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
                     happened_at=scan_at, operator_identity=operator_identity(cp["id"], offset), denial_code=denial_code)
                 add_movement(denied_event)
 
-    # Ten unknown-barcode reviews exercise the bounded, timed manual-review
+    # Ten unknown-barcode reviews exercise the pending manual-review
     # workflow. Visitor permission requests above remain unlimited-time waits.
     manual_requests = []
     from movement_logic import _current_date, _current_time
@@ -739,7 +872,7 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
             request_id = f"REQ-DEMO-MANUAL-{zone_id.upper()}-{checkpoint_number}"
             request_data = {
                 "id": request_id, "subjectId": "", "subjectType": "visitor", "subjectName": "Unregistered barcode",
-                "barcode": barcode, "requester": operator_identity(cp["id"]),
+                "barcode": barcode, "requester": operator_name(cp["id"]),
                 "purpose": "Unregistered badge requires a one-entry review.",
                 "requestedZones": [zone_id], "validFrom": now.isoformat(),
                 "validTo": (now + timedelta(minutes=5)).isoformat(), "status": "pending",
@@ -766,65 +899,93 @@ def fixture_records(now: datetime, identities: dict[str, Any]):
             "data": json_text(data)})
 
     rules = {rule["conditionKey"]: rule for rule in default_alert_rules()}
-    # One open scan-burst, cross-zone, denial-rate, and offline example per zone.
+    # Build operational alert examples from the actual movements and heartbeat
+    # assignments in the fixture, using the same thresholds as the app.
     for zone_id, zone_name in ZONE_SPECS:
         burst_event = burst_source_by_zone[zone_id]
+        burst_rule = rules["scan_burst"]
         burst_id = f"AL-DEMO-BURST-{zone_id.upper()}"
-        burst_data = {"id": burst_id, "severity": "high", "status": "open",
-            "title": rules["scan_burst"]["name"], "reason": f"10 scan attempts were recorded at {burst_event['checkpoint']} within 60 seconds.",
+        burst_data = {"id": burst_id, "severity": burst_rule["severity"], "status": "open",
+            "title": burst_rule["name"], "reason": f"10 scan attempts were recorded at {burst_event['checkpoint']} within 60 seconds.",
             "subjectName": "Checkpoint activity", "subjectId": "", "subjectType": "system", "barcode": "",
             "checkpoint": burst_event["checkpoint"], "checkpointId": burst_event["checkpointId"], "zoneId": zone_id,
             "scanCount": 10, "windowSeconds": 60, "date": burst_event["date"], "time": burst_event["time"],
-            "category": "operational", "ruleId": "rule-scan-burst", "conditionKey": "scan_burst",
+            "category": burst_rule["category"], "ruleId": burst_rule["id"], "conditionKey": "scan_burst",
             "sourceEventId": burst_event["id"], "explanation": "Ten denied attempts occurred inside a 60-second window.",
             "createdAt": burst_event["createdAt"]}
         alert_rows.append({"id": burst_id, "source_event_id": burst_event["id"],
             "created_at": datetime.fromisoformat(burst_event["createdAt"]), "data": json_text(burst_data)})
 
         _, employee, cross_event = next(row for row in cross_zone_events if row[0] == zone_id)
+        cross_rule = rules["cross_building_scan"]
         cross_id = f"AL-DEMO-CROSS-{zone_id.upper()}"
-        cross_data = {"id": cross_id, "severity": "high", "status": "open",
-            "title": rules["cross_building_scan"]["name"],
+        cross_data = {"id": cross_id, "severity": cross_rule["severity"], "status": "open",
+            "title": cross_rule["name"],
             "reason": f"{employee['name']} attempted to enter another zone while still inside {zone_name}.",
             "subjectId": employee["id"], "subjectName": employee["name"], "subjectType": "employee",
             "barcode": employee["barcode"], "checkpoint": cross_event["checkpoint"],
             "checkpointId": cross_event["checkpointId"], "zoneId": zone_id,
-            "category": "presence_anomaly", "ruleId": "rule-cross-building-scan",
+            "category": cross_rule["category"], "ruleId": cross_rule["id"],
             "conditionKey": "cross_building_scan", "sourceEventId": cross_event["id"],
+            "date": cross_event["date"], "time": cross_event["time"],
             "createdAt": cross_event["createdAt"]}
         alert_rows.append({"id": cross_id, "source_event_id": cross_event["id"],
             "created_at": datetime.fromisoformat(cross_event["createdAt"]), "data": json_text(cross_data)})
 
-        denial_event = next(event for event in movement_events.values()
-            if event.get("checkpointId") == f"{zone_id}-1" and event.get("result") == "denied")
-        denial_id = f"AL-DEMO-DENIAL-RATE-{zone_id.upper()}"
-        denial_data = {"id": denial_id, "severity": "high", "status": "acknowledged",
-            "title": rules["checkpoint_denial_rate"]["name"],
-            "reason": "The recent denial rate exceeded the configured threshold compared with this checkpoint's baseline.",
-            "subjectId": "", "subjectName": "Checkpoint activity", "subjectType": "system", "barcode": "",
-            "checkpoint": denial_event["checkpoint"], "checkpointId": f"{zone_id}-1", "zoneId": zone_id,
-            "scanCount": 20, "deniedCount": 14, "denialRate": 0.7, "baselineRate": 0.2,
-            "category": "operational", "ruleId": "rule-checkpoint-denial-rate",
-            "conditionKey": "checkpoint_denial_rate", "sourceEventId": denial_event["id"],
-            "createdAt": (now - timedelta(minutes=10)).isoformat(),
-            "resolvedBy": "Demo Zone Administrator", "resolutionReason": "Checked the access schedule."}
-        alert_rows.append({"id": denial_id, "source_event_id": denial_event["id"],
-            "created_at": now - timedelta(minutes=10), "data": json_text(denial_data)})
+        checkpoint_id = f"{zone_id}-1"
+        recent_start = now - timedelta(minutes=15)
+        baseline_start = now - timedelta(days=7)
+        checkpoint_events = [event for event in movement_events.values()
+            if event.get("checkpointId") == checkpoint_id]
+        recent_events = [event for event in checkpoint_events
+            if recent_start <= datetime.fromisoformat(event["createdAt"]) <= now]
+        baseline_events = sorted((event for event in checkpoint_events
+            if baseline_start <= datetime.fromisoformat(event["createdAt"]) < recent_start),
+            key=lambda event: datetime.fromisoformat(event["createdAt"]))[-100:]
+        recent_total = len(recent_events)
+        recent_denied = sum(event["result"] == "denied" for event in recent_events)
+        baseline_total = len(baseline_events)
+        baseline_denied = sum(event["result"] == "denied" for event in baseline_events)
+        recent_rate = recent_denied / recent_total if recent_total else 0.0
+        baseline_rate = baseline_denied / baseline_total if baseline_total else 0.0
+        if (recent_total >= 10 and recent_rate >= 0.50 and baseline_total >= 20
+                and recent_rate >= baseline_rate * 2.0):
+            denial_event = max(recent_events, key=lambda event: datetime.fromisoformat(event["createdAt"]))
+            denial_id = f"AL-DEMO-DENIAL-RATE-{zone_id.upper()}"
+            denial_data = {"id": denial_id, "severity": rules["checkpoint_denial_rate"]["severity"],
+                "status": "open", "title": rules["checkpoint_denial_rate"]["name"],
+                "reason": (f"{recent_denied} of {recent_total} scans ({recent_rate:.0%}) were denied at "
+                    f"{denial_event['checkpoint']} in the last 15 minutes, versus {baseline_denied} of "
+                    f"{baseline_total} prior scans ({baseline_rate:.0%})."),
+                "subjectId": "", "subjectName": "Checkpoint activity", "subjectType": "system", "barcode": "",
+                "checkpoint": denial_event["checkpoint"], "checkpointId": checkpoint_id, "zoneId": zone_id,
+                "scanCount": recent_total, "deniedCount": recent_denied,
+                "denialRate": recent_rate, "baselineRate": baseline_rate,
+                "category": rules["checkpoint_denial_rate"]["category"],
+                "ruleId": rules["checkpoint_denial_rate"]["id"],
+                "conditionKey": "checkpoint_denial_rate", "sourceEventId": denial_event["id"],
+                "date": denial_event["date"], "time": denial_event["time"],
+                "createdAt": denial_event["createdAt"]}
+            alert_rows.append({"id": denial_id, "source_event_id": denial_event["id"],
+                "created_at": datetime.fromisoformat(denial_event["createdAt"]), "data": json_text(denial_data)})
 
         offline_id = f"AL-DEMO-OFFLINE-{zone_id.upper()}"
         offline_cp = checkpoint_by_id[f"{zone_id}-4"]
-        offline_data = {"id": offline_id, "severity": "high", "status": "open",
-            "title": rules["checkpoint_offline"]["name"],
+        offline_rule = rules["checkpoint_offline"]
+        offline_data = {"id": offline_id, "severity": offline_rule["severity"], "status": "open",
+            "title": offline_rule["name"],
             "reason": f"No heartbeat has been received from the terminal assigned to {zone_name} · {offline_cp['gateLabel']} for at least 5 minutes.",
             "subjectId": "", "subjectName": "Checkpoint terminal", "subjectType": "system", "barcode": "",
             "checkpoint": f"{zone_name} · {offline_cp['gateLabel']}", "checkpointId": offline_cp["id"],
             "zoneId": zone_id, "terminalCount": len(operators_by_checkpoint[offline_cp["id"]]),
-            "lastHeartbeatAt": (now - timedelta(minutes=20)).isoformat(), "timeoutSeconds": 300,
-            "category": "operational", "ruleId": "rule-checkpoint-offline", "conditionKey": "checkpoint_offline",
+            "lastHeartbeatAt": (now - timedelta(minutes=20)).isoformat(),
+            "offlineSince": (now - timedelta(minutes=15)).isoformat(), "timeoutSeconds": 300,
+            "category": offline_rule["category"], "ruleId": offline_rule["id"], "conditionKey": "checkpoint_offline",
             "explanation": "No assigned operator terminal has sent a recent heartbeat.",
-            "createdAt": (now - timedelta(minutes=20)).isoformat()}
+            "date": _current_date(now), "time": _current_time(now),
+            "createdAt": now.isoformat()}
         alert_rows.append({"id": offline_id, "source_event_id": None,
-            "created_at": now - timedelta(minutes=20), "data": json_text(offline_data)})
+            "created_at": now, "data": json_text(offline_data)})
 
     # A small history sample exercises movement annotations without inflating
     # all 5,000 staff scans with artificial comments.
@@ -888,8 +1049,9 @@ async def write_fixture(db, now: datetime, identities: dict[str, Any]) -> dict[s
     await db.execute(text("""
         INSERT INTO presence_state
             (subject_id, state, entry_building_id, last_scan_timestamp, entry_started_at,
-             visitor_overstay_alerted_entry_at)
-        VALUES (:subject_id, :state, :entry_building_id, :last_scan_timestamp, :entry_started_at, :alerted_valid_to)
+             no_break_alerted_interval, visitor_overstay_alerted_entry_at)
+        VALUES (:subject_id, :state, :entry_building_id, :last_scan_timestamp, :entry_started_at,
+                :no_break_alerted_interval, :alerted_valid_to)
     """), records["presence"])
     await db.execute(text("""
         INSERT INTO access_permissions (id, subject_id, data)
@@ -931,8 +1093,8 @@ async def write_fixture(db, now: datetime, identities: dict[str, Any]) -> dict[s
     """))
 
     # Queue assignments, pending visitor approvals, and manual reviews only
-    # after their rows exist in the same transaction. Visitor workflows wait
-    # indefinitely; manual unknown-badge reviews retain their short deadline.
+    # after their rows exist in the same transaction. Both visitor and manual
+    # reviews wait for an administrator decision.
     await enqueue_changed(db)
     for assignment in records["operator_assignments"]:
         await enqueue_checkpoint_assignment(db, assignment["terminal_identity"])

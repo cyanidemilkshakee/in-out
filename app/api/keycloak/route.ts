@@ -71,7 +71,11 @@ async function identityRequest(request: NextRequest) {
     const userId = typeof body.userId === "string" ? body.userId : "";
     const options = { timeoutMs: identityCommandTimeoutMs(action) };
     let result: unknown;
-    if (action === "updateUser" && userId) result = await callPythonApi(`/v1/keycloak/users/${encodeURIComponent(userId)}`, "PATCH", body.input, undefined, options);
+    if (action === "createUser") {
+      result = await callPythonApi("/v1/keycloak/users", "POST", body.input, undefined, options);
+      return NextResponse.json({ data: result }, { status: 201 });
+    }
+    else if (action === "updateUser" && userId) result = await callPythonApi(`/v1/keycloak/users/${encodeURIComponent(userId)}`, "PATCH", body.input, undefined, options);
     else if (action === "setRoles" && userId) result = await callPythonApi(`/v1/keycloak/users/${encodeURIComponent(userId)}/roles`, "PUT", body.input, undefined, options);
     else if (action === "resetPassword" && userId) result = await callPythonApi(`/v1/keycloak/users/${encodeURIComponent(userId)}/password`, "PUT", body.input);
     else if (action === "endSessions" && userId) result = await callPythonApi(`/v1/keycloak/users/${encodeURIComponent(userId)}/logout`, "POST");

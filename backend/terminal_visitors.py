@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import and_, lateral, or_, select, true
 
 from facility_zones import normalize_facility_document
-from models import AccessPermission, Checkpoint, Person, PermissionRequestModel, Subject
+from models import AccessPermission, Checkpoint, OrganizationZone, Person, PermissionRequestModel, Subject
 
 
 def _status(metadata, permission_data, registration_request, now):
@@ -75,6 +75,9 @@ async def terminal_visitors_page(db, checkpoint_id: str, checkpoint: Checkpoint 
     rows = (await db.execute(query)).all()
     has_more = len(rows) > limit
     rows = rows[:limit]
+    zone_name_by_id = dict((await db.execute(
+        select(OrganizationZone.id, OrganizationZone.name)
+    )).all())
     now = datetime.now(timezone.utc)
     items = []
     for subject, person, permission, registration_request in rows:
@@ -99,6 +102,7 @@ async def terminal_visitors_page(db, checkpoint_id: str, checkpoint: Checkpoint 
             "host": metadata.get("host") if isinstance(metadata.get("host"), str) else "",
             "company": metadata.get("company") if isinstance(metadata.get("company"), str) else "",
             "allowedZones": zones,
+            "allowedZoneLabels": {zone: zone_name_by_id[zone] for zone in dict.fromkeys(zones) if zone in zone_name_by_id},
             "validFrom": valid_from if isinstance(valid_from, str) else "",
             "validTo": valid_to if isinstance(valid_to, str) else "",
             "createdAt": metadata.get("createdAt") if isinstance(metadata.get("createdAt"), str) else "",

@@ -440,7 +440,7 @@ Completed decisions belong in history. Dismissing a result notification changes 
 
 ### 10.3 Manual review binds a specific denied attempt
 
-A manual request must identify a recent server-recorded denial with matching barcode, checkpoint, and direction. The source denial must be within ten minutes and cannot be in the future. The unanswered manual-review deadline is also ten minutes.
+A manual request must identify a recent server-recorded denial with matching barcode, checkpoint, and direction. The source denial must be within ten minutes and cannot be in the future. Once submitted, a manual review remains pending until an administrator decides it.
 
 Approval opens a time-limited unused grant. It leaves physical presence unchanged until another matching scan consumes it. Allowed durations are 15, 30, 60, 120, and 240 minutes, with a default of 60.
 
@@ -460,7 +460,7 @@ Scheduled access uses facility time, Asia/Kolkata. A creation start has five min
 
 Approval can retain a previously requested past start while validating the future end. Permanent direct access is supported for zone access. Visitor schedules stay bounded. Visitor workflow expiry is thirty minutes, while the API deliberately permits a still-pending visitor to be decided later if its access window remains valid. The outcome therefore also depends on whether the timeout worker has already committed a denial.
 
-Sources: [permission contracts](../backend/schemas.py), [HTTP process validation](../backend/routers/permissions.py), [direct grants](../backend/permission_grants.py), [decision effects and stale snapshots](../backend/permission_decisions.py), [manual deadline](../backend/manual_review_policy.py), [calendar validation](../backend/access_validation.py).
+Sources: [permission contracts](../backend/schemas.py), [HTTP process validation](../backend/routers/permissions.py), [direct grants](../backend/permission_grants.py), [decision effects and stale snapshots](../backend/permission_decisions.py), [manual review policy](../backend/manual_review_policy.py), [calendar validation](../backend/access_validation.py).
 
 ## 11. Alerts, warnings, and durable restrictions
 
@@ -468,14 +468,17 @@ Sources: [permission contracts](../backend/schemas.py), [HTTP process validation
 
 | Rule | Subjects | Default severity | Condition |
 | --- | --- | --- | --- |
-| No break recorded | Employees | Medium | At least 360 minutes of approved work and zero break minutes |
-| Attendance irregularity | Employees | Medium | No approved entry by 18:00 facility time |
-| Scan in another zone | Employees and visitors | High | A target-zone scan while recorded inside another zone |
-| Continuous presence | Employees and visitors | Medium | More than twelve hours in one ongoing visit |
+| Continuous presence | Employees | Medium | An employee remains inside for at least six hours without an approved exit. One case is refreshed at each later six-hour interval; severity escalates to high after twelve hours unless the configured rule severity is critical. |
+| Attendance irregularity | Active employees | Medium | No approved entry by the configured workday cutoff plus grace period (default 18:00 + 60 minutes), or first entry after that time. Configured holidays and per-employee exception dates are skipped. |
+| Scan in another zone | Employees and visitors | High | A scan at a checkpoint in another zone while the person is recorded inside a different zone. Evaluated in the scan transaction. |
+| Visitor permission overstay | Visitors | Medium | A visitor remains inside after their approved access window expires. One alert is created per visit and permission expiry. |
+| High scan volume | All checkpoints | High | At least 10 scan attempts at one checkpoint within 60 seconds; at most one alert per checkpoint per minute. Evaluated with each fresh scan. |
+| Unusually high denial rate | All checkpoints | High | At least 10 attempts in 15 minutes, at least 50% denied, and at least twice the prior denial rate. The baseline requires 20 or more of up to 100 prior scans from the previous seven days. Evaluated with each fresh scan. |
+| Checkpoint terminal offline | Checkpoints with assigned terminals | High | No assigned terminal has sent a heartbeat for five minutes. Evaluated every minute and resolved automatically when a terminal reconnects or the checkpoint no longer has an assignment. |
 
-Scheduled evaluation runs every five minutes, with a manual evaluation entry point. Cross-zone conflict detection also runs in the scan transaction. Continuous presence uses a persistent visit start and alerted-entry marker. Denials, retries, and redundant entries do not restart the visit. A successful exit ends it.
+Scheduled attendance, continuous-presence, and visitor-overstay evaluation runs hourly, with a manual evaluation entry point; detection can therefore lag a condition by nearly an hour. Checkpoint heartbeat monitoring runs independently every minute. Scan-based rules run in the scan transaction. Continuous presence uses a persistent visit start and alerted-interval marker; denials, retries, and redundant entries do not restart the visit, and a successful exit ends it.
 
-Attendance rules can be selected per employee. A missing assignment inherits eligible defaults. An explicit empty selection disables those assigned attendance rules. Exception dates suppress attendance irregularity. Hardware currently has no eligible scheduled rule assignments.
+Attendance rules can be selected per employee. A missing assignment inherits eligible defaults. An explicit empty selection disables those assigned attendance rules. Exception dates suppress attendance irregularity. System and checkpoint rules are global rather than assigned to individual subjects; hardware currently has no eligible scheduled subject rules.
 
 ### 11.2 Review and warning accounting
 
@@ -577,15 +580,16 @@ The worker polls `inout-task-queue`. It shares/coalesces connection attempts and
 
 | Workflow | Trigger | Main responsibility |
 | --- | --- | --- |
-| `PermissionOverrideWorkflow` | Committed manual-review request | Observe decision or enforce the ten-minute deadline |
+| `PermissionOverrideWorkflow` | Committed manual-review request | Wait for and observe an administrator decision |
 | `VisitorApprovalWorkflow` | Committed visitor request | Observe decision or enforce the thirty-minute workflow deadline |
-| `AlertRuleCronWorkflow` | Durable five-minute schedule | Execute bounded rule-evaluation activities |
+| `AlertRuleCronWorkflow` | Durable hourly schedule (`0 * * * *`) | Execute bounded attendance, continuous-presence, and visitor-overstay evaluation |
+| `CheckpointHeartbeatCronWorkflow` | Durable every-minute schedule (`* * * * *`) | Detect offline assigned terminals and resolve recovered checkpoints |
 
 Deadlines originate from database request creation time. A delayed workflow start therefore cannot restart a full waiting period. The authenticated HTTP route commits the decision. A Temporal signal wakes the workflow to observe it. Activities check database state and cannot turn a forged signal into new approval authority.
 
 Timeout activities invoke the same decision helper in expiry-only mode. Recoverable initial-activity failures have a durable recovery branch with backoff beginning at thirty seconds and capped at five minutes. Business validation and explicitly nonretryable errors remain terminal. Workflow patch markers preserve compatibility with previously recorded histories.
 
-The scheduler bootstrap uses the stable `alert-rule-cron` identity and tolerates an already-started workflow. Alert evaluation has a two-minute activity deadline and a bounded retry policy.
+The scheduler bootstrap retires the legacy five-minute `alert-rule-cron` workflow and starts `alert-rule-cron-hourly`; it tolerates an already-started workflow. Both scheduled evaluations have a two-minute activity deadline and a bounded retry policy.
 
 API readiness still checks Temporal cluster information alongside PostgreSQL and Redis. A Temporal outage can therefore produce readiness 503 even while the process is alive and the independent presence-dispatch implementation can operate. Deployment readiness and internal task independence are separate properties.
 

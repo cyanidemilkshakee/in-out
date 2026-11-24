@@ -23,6 +23,7 @@ import {
   type DashboardTimeRange,
 } from "../../../lib/dateRanges";
 import { useAdminTheme } from "../../hooks/useAdminTheme";
+import { useOrganizationZones } from "../../hooks/useOrganizationZones";
 import { useDataActions } from "../../context/DataContext";
 
 // Register once at module level — safe because ChartJS handles duplicate registrations
@@ -47,6 +48,7 @@ export function DashboardCharts({
 }: DashboardChartsProps) {
   const router = useRouter();
   const { queryDashboardAnalytics } = useDataActions();
+  const { zones, loaded: zonesLoaded } = useOrganizationZones();
   const [timeRange, setTimeRange] = useState<DashboardTimeRange>("Today");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
@@ -349,7 +351,14 @@ export function DashboardCharts({
       <div className="dashboard-breakdown-cluster">
         <div className="analytics-donut dashboard-breakdown">
           <DrillDownDoughnut data={drillDownData} onNodeClick={openDrillDown} />
-          <div className="dashboard-breakdown-title">Total Scan Breakdown</div>
+          <div className="dashboard-breakdown-title">
+            <div>Total Scan Breakdown</div>
+            <div className="dashboard-breakdown-zones" tabIndex={zones.length > 1 ? 0 : undefined}>
+              {zonesLoaded
+                ? (zones.length ? zones.map((zone) => zone.name).join(", ") : "Zone names unavailable")
+                : "Loading zones…"}
+            </div>
+          </div>
         </div>
 
         <div className="vertical-pill-segmented-group" role="group" aria-label="Filter scan breakdown by subject type">
