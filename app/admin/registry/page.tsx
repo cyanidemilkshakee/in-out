@@ -57,7 +57,9 @@ function RegistryWorkspace() {
   const exportController = useRef<AbortController | null>(null);
   const exportPending = useRef(false);
   useEffect(() => () => exportController.current?.abort(), []);
-  const overviewKey = useRef("");
+  const [overview, setOverview] = useState<{ kind: RegistryKind; days: number;
+    summary: RegistryPageData["summary"]; trend: RegistryPageData["trend"] } | null>(null);
+  const [overviewError, setOverviewError] = useState("");
   const activeRead = useRef<AbortController | null>(null);
   const refreshPending = useRef(false);
   const refreshScheduler = useMemo(() => createRefreshScheduler(() => {
@@ -107,16 +109,13 @@ function RegistryWorkspace() {
     activeRead.current = controller;
     refreshPending.current = false;
     refreshScheduler.cancel();
-    const key = JSON.stringify([kind, days, revision]);
-    const includeOverview = overviewKey.current !== key;
     setLoading(true);
     setError("");
     void queryRegistryPage({ kind, days, limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE,
-      search: debouncedSearch.trim() || undefined, sortKey, sortDirection, includeOverview }, controller.signal)
+      search: debouncedSearch.trim() || undefined, sortKey, sortDirection, includeOverview: false }, controller.signal)
       .then(result => {
         if (controller.signal.aborted) return;
-        if (includeOverview) overviewKey.current = key;
-        setData(current => includeOverview ? result : { ...result, summary: current?.summary, trend: current?.trend });
+        setData(result);
         if (Number.isSafeInteger(result.eventRevision)) window.dispatchEvent(new CustomEvent("inout:snapshot-revision", {
           detail: { revision: result.eventRevision, scope: "registry" },
         }));
@@ -132,11 +131,23 @@ function RegistryWorkspace() {
     return () => { controller.abort(); if (activeRead.current === controller) activeRead.current = null; };
   }, [kind, days, page, debouncedSearch, search, sortKey, sortDirection, revision, queryRegistryPage, refreshScheduler]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    setOverviewError("");
+    void queryRegistryPage({ kind, days, limit: 1, offset: 0, overviewOnly: true }, controller.signal)
+      .then(result => {
+        if (!controller.signal.aborted) setOverview({ kind, days, summary: result.summary, trend: result.trend });
+      })
+      .catch(() => { if (!controller.signal.aborted) setOverviewError("Registry overview is temporarily unavailable."); });
+    return () => controller.abort();
+  }, [kind, days, revision, queryRegistryPage]);
+
   const visible = data?.kind === kind ? data : null;
   const sessionsByPerson = useMemo(() => new Map(Object.entries(visible?.activityDays ?? {}).map(([id, activityDays]) => [id,
     employeeActivityPatterns({ days: activityDays, totalHours: 0, previousTotalHours: 0, startAt: "", endAt: "", previousStartAt: "", previousEndAt: "" }).reverse(),
   ])), [visible?.activityDays]);
-  const summary = visible?.summary;
+  const visibleOverview = overview?.kind === kind && overview.days === days ? overview : null;
+  const summary = visibleOverview?.summary;
   const frameMetric = kind === "employee" ? `${summary?.inside ?? 0}/${summary?.total ?? 0} on-site`
     : kind === "visitor" ? `${summary?.pending ?? 0} pending · ${summary?.preApproved ?? 0} pre-approved`
     : `${summary?.restricted ?? 0} restricted`;
@@ -198,7 +209,7 @@ function RegistryWorkspace() {
     headerRight={<MetricTrendChart title={kind === "employee" ? "Working hours" : kind === "visitor" ? "Visitor movements" : "Hardware scans"}
       valueLabel={kind === "employee" ? "AVG WORKING HOURS" : kind === "visitor" ? "VISITOR MOVEMENTS" : "HARDWARE SCANS"}
       timeRange={timeRange} onTimeRangeChange={setTimeRange} color={kind === "employee" ? "#ea580c" : kind === "visitor" ? "#db2777" : "#8b5cf6"}
-      points={[]} aggregation={kind === "employee" ? "average" : "sum"} unit={kind === "employee" ? "h" : ""} summary={visible?.trend} />}
+      points={[]} aggregation={kind === "employee" ? "average" : "sum"} unit={kind === "employee" ? "h" : ""} summary={visibleOverview?.trend} />}
   >
     <section className="registry-workspace"><div className="admin-panel workspace-main" aria-busy={loading}>
       <div className="filter-bar">
@@ -211,6 +222,7 @@ function RegistryWorkspace() {
         <label className="search-control registry-search-control"><span className="sr-only">Search</span>
           <input type="search" maxLength={200} placeholder={`Search ${tab.label.toLowerCase()}...`} value={search} onChange={event => setSearch(event.target.value)} /></label>
       </div>
+      {overviewError ? <p className="inline-note" role="status">{overviewError}</p> : null}
       {error ? <p className="inline-note" role="alert">{error} <button type="button" onClick={reload}>Retry</button></p> : null}
       {kind === "employee" ? <EmployeeTable people={visible?.people ?? []} checkpoints={visible?.checkpoints ?? []} movements={visible?.movements ?? []} sessionsByPerson={sessionsByPerson}
         timeRange={timeRange} averageHoursByPerson={visible?.averages ?? null} averageHoursLoading={loading} permissions={[]} alerts={[]} sort={sort} />

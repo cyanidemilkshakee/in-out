@@ -186,6 +186,7 @@ class UserManagementStepUpDependencyTests(StepUpSettingsFixture, unittest.Isolat
             return {"auth_time": payload["authTime"]}
         app.dependency_overrides[verify_admin_request] = verified_admin
         with patch("routers.keycloak_admin.time.time", return_value=NOW), \
+             patch("routers.keycloak_admin._admin_service_token", new=AsyncMock(return_value="provider-service")) as provider, \
              patch("routers.keycloak_admin.require_unlocked_window", new=AsyncMock()) as guard:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 headers = {"Authorization": "Bearer " + TOKEN, "X-InOut-Step-Up": proof_for(payload)}
@@ -201,6 +202,7 @@ class UserManagementStepUpDependencyTests(StepUpSettingsFixture, unittest.Isolat
                 app.dependency_overrides[verify_admin_request] = forbidden_admin
                 self.assertEqual((await client.get("/protected", headers=headers)).status_code, 403)
                 self.assertEqual(guard.await_count, 1, "Rejected authentication or proof must never reach the authorization guard")
+                provider.assert_awaited_once()
 
 
 if __name__ == "__main__":

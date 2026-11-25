@@ -13,6 +13,7 @@ import csv
 import json
 import os
 import secrets
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -86,10 +87,6 @@ VISITOR_PURPOSES = (
 )
 APP_ROLES = frozenset({"master-admin", "zone-admin", "operator"})
 FACILITY_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
-
-
-def as_iso(value: datetime | None) -> str | None:
-    return value.isoformat() if value else None
 
 
 def display_name(index: int, *, offset: int = 0) -> str:
@@ -287,7 +284,7 @@ async def ensure_demo_account(
             "zoneId": zone_id, "checkpointId": checkpoint_id, "email": email}
 
 
-async def provision_keycloak_identities() -> dict[str, Any]:
+async def provision_keycloak_identities(*, export_credentials: bool = False) -> dict[str, Any]:
     if not KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME or not KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD:
         raise RuntimeError("Set KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME and KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD in .env before provisioning demo operators")
     async with httpx.AsyncClient(base_url=KEYCLOAK_BASE, timeout=20.0) as unauthenticated:
@@ -341,17 +338,33 @@ async def provision_keycloak_identities() -> dict[str, Any]:
                     "name": f"{operator_first_name} {operator_last_name}"})
                 accounts.append(operator)
 
-    CREDENTIALS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with CREDENTIALS_PATH.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=("username", "password", "role", "zoneId", "checkpointId", "email", "keycloakUserId"))
-        writer.writeheader()
-        for account in accounts:
-            writer.writerow({"username": account["username"], "password": account["password"],
-                "role": account["role"], "zoneId": account["zoneId"],
-                "checkpointId": account["checkpointId"], "email": account["email"],
-                "keycloakUserId": account["id"]})
-    print(f"✓ Provisioned {len(accounts)} demo Keycloak identities; credentials saved to {CREDENTIALS_PATH}.")
+    if export_credentials:
+        write_credentials(accounts)
+        print(f"✓ Provisioned {len(accounts)} demo Keycloak identities; credentials saved to {CREDENTIALS_PATH}.")
+    else:
+        print(f"✓ Provisioned {len(accounts)} demo Keycloak identities.")
     return identities
+
+
+def write_credentials(accounts) -> None:
+    directory = CREDENTIALS_PATH.parent
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                                         dir=directory, delete=False) as file:
+            temporary_path = Path(file.name)
+            writer = csv.DictWriter(file, fieldnames=("username", "password", "role", "zoneId", "checkpointId", "email", "keycloakUserId"))
+            writer.writeheader()
+            for account in accounts:
+                writer.writerow({"username": account["username"], "password": account["password"],
+                    "role": account["role"], "zoneId": account["zoneId"],
+                    "checkpointId": account["checkpointId"], "email": account["email"],
+                    "keycloakUserId": account["id"]})
+        temporary_path.replace(CREDENTIALS_PATH)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 async def reset_application_rows(db) -> None:
@@ -1122,13 +1135,17 @@ async def main() -> None:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--provision-keycloak", action="store_true", help="Create or refresh local test identities through the Keycloak Admin API")
     source.add_argument("--identities", type=Path, help="Use a JSON identity map already provisioned in Keycloak")
+    parser.add_argument("--export-credentials", action="store_true", help="Save demo login credentials in an owner-only CSV")
     args = parser.parse_args()
+    export_credentials = args.export_credentials or os.getenv("DEMO_EXPORT_CREDENTIALS") == "true"
+    if export_credentials and not args.provision_keycloak:
+        parser.error("--export-credentials requires --provision-keycloak")
     if not args.reset:
         parser.error("--reset is required because this full fixture replaces all application records")
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL is not configured")
 
-    identities = await provision_keycloak_identities() if args.provision_keycloak else json.loads(args.identities.read_text(encoding="utf-8"))
+    identities = await provision_keycloak_identities(export_credentials=export_credentials) if args.provision_keycloak else json.loads(args.identities.read_text(encoding="utf-8"))
     identity_maps(identities)
     engine = create_async_engine(DATABASE_URL, hide_parameters=True)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -1143,7 +1160,8 @@ async def main() -> None:
         print("  Zone access: 100 employee, visitor, and hardware records per zone.")
         print("  Operators: 7 real Keycloak operator identities per zone, assigned across all 4 checkpoints.")
         print("  Zone administrators: 1 real Keycloak zone-admin identity per zone; demo profiles start offline.")
-        print("  Login passwords are in the private full-demo-accounts.csv file, never printed to logs.")
+        if export_credentials:
+            print("  Login passwords are in the private full-demo-accounts.csv file, never printed to logs.")
     finally:
         await engine.dispose()
 

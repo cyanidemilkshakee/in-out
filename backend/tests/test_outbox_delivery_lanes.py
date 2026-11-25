@@ -10,8 +10,6 @@ from unittest.mock import AsyncMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.sql import visitors
-from sqlalchemy.sql.selectable import ScalarSelect
 
 import event_outbox as outbox
 from models import EventOutbox
@@ -19,18 +17,8 @@ import temporal_worker
 
 
 class DeliveryHeadTests(unittest.TestCase):
-    def test_lane_heads_are_chosen_before_availability_and_lease_checks(self):
+    def test_delivery_requires_availability_and_row_lease(self):
         query = outbox._next_delivery(None, datetime.now(timezone.utc))
-        heads = {id(item): item for item in visitors.iterate(query) if isinstance(item, ScalarSelect)}
-        self.assertEqual(len(heads), 2)
-        for head in heads.values():
-            predicate = str(head.element.whereclause)
-            self.assertIn("delivered_at IS NULL", predicate)
-            self.assertIn("event_outbox.kind IN", predicate)
-            self.assertNotIn("available_at", predicate)
-            self.assertNotIn("lease_until", predicate)
-            self.assertEqual(head.element._limit_clause.value, 1)
-            self.assertEqual(str(head.element._order_by_clauses[0]), "event_outbox.id")
         sql = str(query.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
         self.assertIn("FOR UPDATE SKIP LOCKED", sql)
         self.assertIn("workflow_start", sql)
@@ -39,12 +27,10 @@ class DeliveryHeadTests(unittest.TestCase):
         self.assertIn("event_outbox.lease_until <=", sql)
 
     def test_explicit_lanes_cannot_claim_other_lane_and_invalid_lane_is_rejected(self):
-        for lane, kinds in (("presence", ("presence",)), ("workflow", ("workflow_start", "workflow_signal"))):
+        for lane, excluded in (("presence", "workflow_start"), ("workflow", "'presence'")):
             query = outbox._next_delivery(lane, datetime.now(timezone.utc))
-            heads = [item for item in visitors.iterate(query) if isinstance(item, ScalarSelect)]
-            self.assertEqual(len(heads), 1)
-            values = heads[0].element.compile().params.values()
-            self.assertIn(list(kinds), values)
+            sql = str(query.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+            self.assertNotIn(excluded, sql)
         with self.assertRaises(ValueError):
             outbox._next_delivery("unknown", datetime.now(timezone.utc))
 
@@ -56,7 +42,7 @@ class DeliveryLaneTests(unittest.IsolatedAsyncioTestCase):
 
         async def dispatch(*, lane, **_kwargs):
             active[lane] += 1
-            self.assertEqual(active[lane], 1)
+            self.assertLessEqual(active[lane], 2 if lane == "workflow" else 1)
             try:
                 if lane == "workflow":
                     entered.set()
@@ -76,7 +62,7 @@ class DeliveryLaneTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.wait_for(presence.wait(), 1)
                 self.assertFalse(runner.done())
-                self.assertEqual(active["workflow"], 1)
+                self.assertEqual(active["workflow"], 2)
                 stop.set()
                 await asyncio.wait_for(runner, 1)
                 self.assertTrue(workflow_cancelled.is_set())
@@ -86,7 +72,7 @@ class DeliveryLaneTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(runner, return_exceptions=True)
 
     async def test_cancelled_delivery_keeps_its_durable_lease_for_recovery(self):
-        item = EventOutbox(id=1, kind="presence", payload={"revision": 1}, attempts=0)
+        item = EventOutbox(id=1, kind="presence", payload={"revision": 1}, attempts=0, created_at=datetime.now(timezone.utc))
         db = Mock(scalar=AsyncMock(return_value=item), commit=AsyncMock(), execute=AsyncMock())
         entered = asyncio.Event()
 

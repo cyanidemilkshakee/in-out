@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import os
 import sys
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -150,6 +151,7 @@ class DataLimitTests(unittest.IsolatedAsyncioTestCase):
         from routers.presence import LeasedStreamingResponse
         self.config.DATA_BYTES_PER_MINUTE = 20
         closed, messages = [], []
+        lease = SimpleNamespace(expires_at=time.time() + 300)
         async def events():
             try:
                 yield b"data: first\n\n"
@@ -159,7 +161,7 @@ class DataLimitTests(unittest.IsolatedAsyncioTestCase):
                 closed.append(True)
         async def app(scope, receive, send):
             scope.setdefault("state", {})["limit_identity"] = "verified:alice"
-            await LeasedStreamingResponse(events(), lease="fixture-lease",
+            await LeasedStreamingResponse(events(), lease=lease, claims={"sub": "alice"},
                 media_type="text/event-stream")(scope, receive, send)
         scope = {"type": "http", "method": "GET", "path": "/stream", "headers": [],
                  "asgi": {"spec_version": "2.4"}}
@@ -168,7 +170,7 @@ class DataLimitTests(unittest.IsolatedAsyncioTestCase):
             await DataLimitsMiddleware(app)(scope, AsyncMock(return_value={"type": "http.request"}),
                 AsyncMock(side_effect=lambda message: messages.append(message)))
         self.assertEqual(closed, [True])
-        release.assert_awaited_once_with("fixture-lease")
+        release.assert_awaited_once_with(lease)
         body = b"".join(message.get("body", b"") for message in messages)
         self.assertIn(b"data: first", body)
         self.assertIn(b"event: throttled", body)

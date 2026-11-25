@@ -80,12 +80,14 @@ class TerminalAssignmentTests(unittest.IsolatedAsyncioTestCase):
             db.commit.assert_awaited_once()
             publish.assert_awaited_once_with(db, "browser:operator")
 
-    async def test_password_creation_requires_invitation_before_keycloak_write(self):
+    async def test_password_creation_requires_a_scoped_checkpoint(self):
+        payload = keycloak_admin.CreateUserRequest(username="new-operator", firstName="New", lastName="Operator",
+            email="operator@example.invalid", password="test-example-password", roles=["operator"])
         with patch("routers.keycloak_admin._request", new=AsyncMock()) as identity:
             with self.assertRaises(HTTPException) as error:
-                await keycloak_admin.create_user("token", {
+                await keycloak_admin.create_user(payload, "token", AsyncMock(), {
                     "sub": "master", "realm_access": {"roles": ["master-admin"]}})
-            self.assertEqual(error.exception.status_code, 410)
+            self.assertEqual(error.exception.status_code, 422)
             identity.assert_not_awaited()
 
     async def test_physical_certificate_identity_cannot_select_another_checkpoint(self):

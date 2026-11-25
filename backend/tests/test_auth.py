@@ -199,11 +199,9 @@ class ConcurrentAuthenticationTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         AuthenticationTests.setUp(self)
-        # Exercise the real revocation check without connecting to a running
-        # Redis. Signature/JWKS verification remains real in these fixtures.
-        self.revocation_store = AsyncMock()
-        self.revocation_store.mget.return_value = (None, None)
-        store = patch("token_revocation.get_redis_pool", return_value=self.revocation_store)
+        # Isolate storage while exercising real signature and revocation checks.
+        self.revocation_store = AsyncMock(return_value=(None, False))
+        store = patch("token_revocation._revocation_states", new=self.revocation_store)
         store.start()
         self.addCleanup(store.stop)
 
@@ -227,12 +225,12 @@ class ConcurrentAuthenticationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fetch_keys.call_count, 1)
 
     async def test_revoked_signed_tokens_are_rejected_after_key_verification(self):
-        self.revocation_store.mget.return_value = (str(time.time()), None)
+        self.revocation_store.return_value = (time.time(), False)
         with patch("auth.httpx.get", return_value=self.response("old")) as fetch_keys:
             responses = await self.parallel_requests(self.token(), count=3)
         self.assertEqual([response.status_code for response in responses], [401] * 3)
         self.assertEqual(fetch_keys.call_count, 1)
-        self.assertEqual(self.revocation_store.mget.await_count, 3)
+        self.assertEqual(self.revocation_store.await_count, 3)
 
     async def test_expired_cache_parallel_requests_join_refresh_and_remove_retired_key(self):
         with patch("auth.httpx.get", return_value=self.response("old")), patch("auth.time.monotonic", return_value=100):

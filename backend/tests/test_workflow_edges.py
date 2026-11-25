@@ -183,7 +183,7 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
             visitor_request = await db.get(PermissionRequestModel, visitor.json()["id"])
             visitor_request.created_at = datetime.now(timezone.utc) - timedelta(minutes=31)
             await db.commit()
-            timed_out = await apply_permission_decision(db, visitor.json()["id"], "denied", "system", "No response", from_activity=True, expire_only=True)
+            timed_out = await apply_permission_decision(db, visitor.json()["id"], "denied", "system", "No response", from_activity=True)
             await db.commit()
             self.assertEqual(approved["request"]["status"], "approved")
             self.assertEqual(timed_out["request"]["status"], "pending")
@@ -199,7 +199,7 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
                 "requestedZones": ["a"], "validFrom": now.isoformat(),
                 "validTo": (now + timedelta(hours=1)).isoformat()}))
             await db.commit()
-            result = await apply_permission_decision(db, "legacy", "denied", "system", "Timed out", from_activity=True, expire_only=True)
+            result = await apply_permission_decision(db, "legacy", "denied", "system", "Timed out", from_activity=True)
             await db.commit()
             self.assertEqual(result["request"]["status"], "pending")
             self.assertEqual((await db.get(AccessPermission, "visitor-permission")).data, original)

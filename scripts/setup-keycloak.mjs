@@ -6,7 +6,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SELF_SERVICE_ROLES = ["manage-account", "view-profile"];
 const APPLICATION_ROLES = ["zone-admin", "operator"];
-const DELEGATED_ADMIN_ROLES = ["manage-users", "query-users", "view-users", "view-realm"];
+const ACCOUNT_ADMIN_CLIENT_ID = "inout-user-admin";
+const ACCOUNT_ADMIN_ROLES = ["manage-users", "query-users", "view-users", "view-realm"];
 const PASSWORD_ACTION_PROVIDERS = ["setup", "change"];
 export const INTERACTION_PROTOCOL = "inout-app-interactions-v1";
 export const INTERACTION_EXTENSION_VERSION = 1;
@@ -373,13 +374,21 @@ export function missingFrontendRoleClaims(token, userRoleNames) {
   if (roles.length) for (const name of SELF_SERVICE_ROLES) {
     if (!token.resource_access?.account?.roles?.includes(name)) missing.push(`account:${name}`);
   }
-  if (roles.includes("zone-admin")) for (const name of DELEGATED_ADMIN_ROLES) {
-    if (!token.resource_access?.["realm-management"]?.roles?.includes(name)) missing.push(`realm-management:${name}`);
+  if (roles.length && token.resource_access?.["realm-management"]?.roles?.length) {
+    missing.push("realm-management:unexpected-browser-roles");
   }
   return missing;
 }
 
 export async function repairKeycloakAccountAccess(api, base, { apply = false } = {}) {
+  if (!await configureManagedProfileAttributes(api, [ACCOUNT_PROVISIONING_ATTRIBUTE], "Account provisioning", { apply })) return false;
+  const accountSecret = process.env.KEYCLOAK_ADMIN_SERVICE_CLIENT_SECRET;
+  if (accountSecret && [process.env.KEYCLOAK_CLIENT_SECRET, process.env.KEYCLOAK_INVITE_CLIENT_SECRET].includes(accountSecret)) {
+    throw new Error("The account administration client requires an independent secret");
+  }
+  if (!await configureManagedAdminClient(api, { apply, clientSecret: accountSecret,
+    secretName: "KEYCLOAK_ADMIN_SERVICE_CLIENT_SECRET", clientId: ACCOUNT_ADMIN_CLIENT_ID,
+    label: "Account administration", managementRoles: ACCOUNT_ADMIN_ROLES })) return false;
   const expectedAdminApiAudience = `${base.replace(/\/+$/, "")}/admin/realms/inout`;
   const get = async (path) => (await api(path)).json();
   const [account] = await get("/clients?clientId=account");
@@ -395,6 +404,19 @@ export async function repairKeycloakAccountAccess(api, base, { apply = false } =
   const audienceMapper = missingApiAudienceMapper(frontend.protocolMappers || []);
   const scopePlans = await prepareApplicationClientScopes(api, [frontend, ...(postman ? [postman] : [])]);
   const accountRoles = await get(`/clients/${account.id}/roles`);
+  const management = await findInvitationClient(api, "realm-management");
+  if (!management) throw new Error("Keycloak realm-management client is missing");
+  for (const name of ["zone-admin", "master-admin", "operator"]) {
+    const path = `/roles/${name}/composites`;
+    const roles = (await get(path)).filter(role => role.containerId === management.id);
+    if (roles.length) {
+      if (!apply) return false;
+      await api(path, { method: "DELETE", body: roles });
+      if ((await get(path)).some(role => role.containerId === management.id)) {
+        throw new Error(`Keycloak did not remove native management roles from ${name}`);
+      }
+    }
+  }
   const plans = [];
   for (const name of ["zone-admin", "operator"]) {
     const existing = await get(`/roles/${name}/composites`);
@@ -614,6 +636,10 @@ const INVITATION_CLIENT_CONFIGURATION = {
   standardFlowEnabled: false, implicitFlowEnabled: false, directAccessGrantsEnabled: false,
   serviceAccountsEnabled: true, fullScopeAllowed: false, redirectUris: [], webOrigins: [],
 };
+const ACCOUNT_PROVISIONING_ATTRIBUTE = {
+  name: "inout_provisioning_id", displayName: "InOut provisioning reference",
+  permissions: { view: ["admin"], edit: ["admin"] }, multivalued: false,
+};
 const INVITATION_PROFILE_ATTRIBUTES = [
   { name: "invite_status", displayName: "Invitation status" },
   { name: "invite_nonce_hash", displayName: "Invitation token hash" },
@@ -633,9 +659,9 @@ async function invitationDocument(api, path) {
   return value;
 }
 
-function invitationProfileAttributesReady(profile) {
+function managedProfileAttributesReady(profile, expectedAttributes) {
   if (!Array.isArray(profile?.attributes)) return false;
-  return INVITATION_PROFILE_ATTRIBUTES.every(expected => {
+  return expectedAttributes.every(expected => {
     const matches = profile.attributes.filter(attribute => attribute?.name === expected.name);
     if (matches.length !== 1) return false;
     const attribute = matches[0];
@@ -646,27 +672,27 @@ function invitationProfileAttributesReady(profile) {
   });
 }
 
-async function configureInvitationProfileAttributes(api, { apply = false, log = console.log } = {}) {
+async function configureManagedProfileAttributes(api, expectedAttributes, label, { apply = false, log = console.log } = {}) {
   const profile = await invitationDocument(api, "/users/profile");
   if (!Array.isArray(profile.attributes)) throw new Error("Keycloak returned an invalid user-profile attribute list");
   const counts = new Map();
   for (const attribute of profile.attributes) {
-    if (INVITATION_PROFILE_ATTRIBUTES.some(expected => expected.name === attribute?.name)) {
+    if (expectedAttributes.some(expected => expected.name === attribute?.name)) {
       counts.set(attribute.name, (counts.get(attribute.name) || 0) + 1);
     }
   }
-  if ([...counts.values()].some(count => count > 1)) throw new Error("Keycloak has duplicate invitation user-profile attributes; inspect them before repair");
-  if (invitationProfileAttributesReady(profile)) {
-    log("Invitation user profile: hidden admin-only invitation fields configured");
+  if ([...counts.values()].some(count => count > 1)) throw new Error(`Keycloak has duplicate ${label.toLowerCase()} user-profile attributes; inspect them before repair`);
+  if (managedProfileAttributesReady(profile, expectedAttributes)) {
+    log(`${label} user profile: hidden admin-only fields configured`);
     return true;
   }
   if (!apply) {
-    log("Invitation user profile: invitation fields need setup (run with --apply)");
+    log(`${label} user profile: fields need setup (run with --apply)`);
     return false;
   }
 
   const attributes = [...profile.attributes];
-  for (const expected of INVITATION_PROFILE_ATTRIBUTES) {
+  for (const expected of expectedAttributes) {
     const index = attributes.findIndex(attribute => attribute?.name === expected.name);
     if (index < 0) {
       attributes.push(expected);
@@ -678,8 +704,8 @@ async function configureInvitationProfileAttributes(api, { apply = false, log = 
   }
   await api("/users/profile", { method: "PUT", body: { ...profile, attributes } });
   const verified = await invitationDocument(api, "/users/profile");
-  if (!invitationProfileAttributesReady(verified)) throw new Error("Keycloak did not confirm the admin-only invitation user-profile fields");
-  log("Invitation user profile: hidden admin-only invitation fields configured");
+  if (!managedProfileAttributesReady(verified, expectedAttributes)) throw new Error(`Keycloak did not confirm the admin-only ${label.toLowerCase()} user-profile fields`);
+  log(`${label} user profile: hidden admin-only fields configured`);
   return true;
 }
 
@@ -803,25 +829,25 @@ export async function configureZohoInvitationBroker(api, { apply = false, idpAli
   return true;
 }
 
-export async function configureInvitationClient(api, { apply = false, clientSecret, log = console.log } = {}) {
+async function configureManagedAdminClient(api, { apply, clientSecret, secretName, clientId,
+  label, managementRoles, log = console.log }) {
   if (typeof clientSecret !== "string" || !/^[A-Za-z0-9_-]{32,256}$/.test(clientSecret)) {
-    throw new Error("Set KEYCLOAK_INVITE_CLIENT_SECRET to an independent random URL-safe secret of at least 32 characters");
+    throw new Error(`Set ${secretName} to an independent random URL-safe secret of at least 32 characters`);
   }
-  const needsRepair = () => { log("Invitations: server-only Keycloak client needs setup (run with --apply)"); return false; };
-  if (!await configureInvitationProfileAttributes(api, { apply, log })) return false;
-  let client = await findInvitationClient(api, INVITATION_CLIENT_ID);
+  const needsRepair = () => { log(`${label}: server-only Keycloak client needs setup (run with --apply)`); return false; };
+  let client = await findInvitationClient(api, clientId);
   if (!client) {
     if (!apply) return needsRepair();
     await api("/clients", { method: "POST", body: {
-      clientId: INVITATION_CLIENT_ID, name: "InOut invitation acceptance",
-      description: "Server-only account activation for single-use invitations.",
+      clientId, name: `InOut ${label.toLowerCase()}`,
+      description: "Server-only InOut identity operations.",
       ...INVITATION_CLIENT_CONFIGURATION, enabled: false, secret: clientSecret,
     } });
-    client = await findInvitationClient(api, INVITATION_CLIENT_ID);
-    if (!client) throw new Error("Keycloak did not create the invitation service client");
+    client = await findInvitationClient(api, clientId);
+    if (!client) throw new Error("Keycloak did not create the managed service client");
   }
   client = await invitationDocument(api, `/clients/${encodeURIComponent(client.id)}`);
-  if (client.protocol !== "openid-connect" || client.publicClient !== false) throw new Error("The invitation service must be a confidential OIDC client");
+  if (client.protocol !== "openid-connect" || client.publicClient !== false) throw new Error("The managed service must be a confidential OIDC client");
   const clientPath = `/clients/${encodeURIComponent(client.id)}`;
   const adminApiScopes = (await invitationDocument(api, "/client-scopes")).filter(scope => scope?.name === "kc-admin-api");
   if (adminApiScopes.length !== 1 || !adminApiScopes[0]?.id) {
@@ -831,15 +857,15 @@ export async function configureInvitationClient(api, { apply = false, clientSecr
   if (!hasAdminApiScope && !apply) return needsRepair();
   if (!hasAdminApiScope) await addDefaultAdminApiScope(api, client.id, adminApiScopes[0]);
   const savedSecret = await invitationDocument(api, `${clientPath}/client-secret`);
-  if (savedSecret.value !== clientSecret) throw new Error("KEYCLOAK_INVITE_CLIENT_SECRET does not match the existing client; preserve its secret or coordinate a separate rotation");
+  if (savedSecret.value !== clientSecret) throw new Error(`${secretName} does not match the existing client; preserve its secret or coordinate a separate rotation`);
   if (!invitationClientReady(client)) {
     if (!apply) return needsRepair();
     await api(clientPath, { method: "PUT", body: { ...INVITATION_CLIENT_CONFIGURATION, enabled: false } });
     client = await invitationDocument(api, clientPath);
   }
   const serviceUser = await invitationDocument(api, `${clientPath}/service-account-user`);
-  if (typeof serviceUser.id !== "string" || !serviceUser.id || serviceUser.username !== `service-account-${INVITATION_CLIENT_ID}`) {
-    throw new Error("Keycloak did not confirm the invitation service account");
+  if (typeof serviceUser.id !== "string" || !serviceUser.id || serviceUser.username !== `service-account-${clientId}`) {
+    throw new Error("Keycloak did not confirm the managed service account");
   }
   const management = await findInvitationClient(api, "realm-management");
   if (!management) throw new Error("Keycloak realm-management client is missing");
@@ -849,13 +875,13 @@ export async function configureInvitationClient(api, { apply = false, clientSecr
   ]);
   if (!Array.isArray(realmMappings) || !Array.isArray(managementMappings) ||
       realmMappings.some(role => INVITATION_APPLICATION_ROLES.has(role.name) || !DEFAULT_REALM_ROLES.has(role.name))) {
-    throw new Error("Invitation service account has unexpected realm role mappings; inspect it before provisioning");
+    throw new Error("Managed service account has unexpected realm role mappings; inspect it before provisioning");
   }
   const currentNames = new Set(managementMappings.map(role => role.name));
-  if ([...currentNames].some(name => !INVITATION_MANAGEMENT_ROLES.includes(name))) throw new Error("Invitation service account has unexpected realm-management roles; remove them before provisioning");
+  if ([...currentNames].some(name => !managementRoles.includes(name))) throw new Error("Managed service account has unexpected realm-management roles; remove them before provisioning");
   const expectedRoleModels = [];
   const roleModels = [];
-  for (const name of INVITATION_MANAGEMENT_ROLES) {
+  for (const name of managementRoles) {
     const role = await invitationDocument(api, `/clients/${encodeURIComponent(management.id)}/roles/${encodeURIComponent(name)}`);
     if (typeof role.id !== "string" || !role.id) throw new Error(`Keycloak is missing the ${name} role`);
     expectedRoleModels.push(role);
@@ -864,32 +890,38 @@ export async function configureInvitationClient(api, { apply = false, clientSecr
   if (roleModels.length && !apply) return needsRepair();
   if (roleModels.length) await api(`/users/${encodeURIComponent(serviceUser.id)}/role-mappings/clients/${encodeURIComponent(management.id)}`, { method: "POST", body: roleModels });
   const verifiedMappings = await invitationDocument(api, `/users/${encodeURIComponent(serviceUser.id)}/role-mappings/clients/${encodeURIComponent(management.id)}`);
-  if (!Array.isArray(verifiedMappings) || !sameSet(verifiedMappings.map(role => role.name), INVITATION_MANAGEMENT_ROLES)) throw new Error("Keycloak did not confirm the invitation service account restricted roles");
+  if (!Array.isArray(verifiedMappings) || !sameSet(verifiedMappings.map(role => role.name), managementRoles)) throw new Error("Keycloak did not confirm the managed service account restricted roles");
   // A client with Full Scope Allowed disabled must explicitly include its
   // assigned realm-management roles in its role scope mappings. Service-account
   // role assignments alone do not place those roles in its access token.
   const managementScopePath = `${clientPath}/scope-mappings/clients/${encodeURIComponent(management.id)}`;
   const currentScopeMappings = await invitationDocument(api, managementScopePath);
-  if (!Array.isArray(currentScopeMappings) || currentScopeMappings.some(role => !INVITATION_MANAGEMENT_ROLES.includes(role.name))) {
-    throw new Error("Invitation client has unexpected realm-management role scopes; inspect them before provisioning");
+  if (!Array.isArray(currentScopeMappings) || currentScopeMappings.some(role => !managementRoles.includes(role.name))) {
+    throw new Error("Managed client has unexpected realm-management role scopes; inspect them before provisioning");
   }
   const currentScopeNames = new Set(currentScopeMappings.map(role => role.name));
   const missingScopeRoles = expectedRoleModels.filter(role => !currentScopeNames.has(role.name));
   if (missingScopeRoles.length && !apply) return needsRepair();
   if (missingScopeRoles.length) await api(managementScopePath, { method: "POST", body: missingScopeRoles });
   const verifiedScopeMappings = await invitationDocument(api, managementScopePath);
-  if (!Array.isArray(verifiedScopeMappings) || !sameSet(verifiedScopeMappings.map(role => role.name), INVITATION_MANAGEMENT_ROLES)) {
-    throw new Error("Keycloak did not confirm the invitation client role scopes");
+  if (!Array.isArray(verifiedScopeMappings) || !sameSet(verifiedScopeMappings.map(role => role.name), managementRoles)) {
+    throw new Error("Keycloak did not confirm the managed client role scopes");
   }
   if (!invitationClientReady(client)) {
     if (!apply) return needsRepair();
     await api(clientPath, { method: "PUT", body: { enabled: true } });
     client = await invitationDocument(api, clientPath);
   }
-  if (!invitationClientReady(client)) throw new Error("Keycloak did not confirm the server-only invitation client configuration");
-  if (!await configureZohoInvitationBroker(api, { apply, log })) return false;
-  log("Invitations: server-only service account configured with user-management access");
+  if (!invitationClientReady(client)) throw new Error("Keycloak did not confirm the server-only managed client configuration");
+  log(`${label}: server-only service account configured with user-management access`);
   return true;
+}
+
+export async function configureInvitationClient(api, { apply = false, clientSecret, log = console.log } = {}) {
+  if (!await configureManagedProfileAttributes(api, INVITATION_PROFILE_ATTRIBUTES, "Invitation", { apply, log })) return false;
+  if (!await configureManagedAdminClient(api, { apply, clientSecret, secretName: "KEYCLOAK_INVITE_CLIENT_SECRET",
+    clientId: INVITATION_CLIENT_ID, label: "Invitations", managementRoles: INVITATION_MANAGEMENT_ROLES, log })) return false;
+  return configureZohoInvitationBroker(api, { apply, log });
 }
 
 export const PASSWORD_UPDATE_CLIENT_ID = "inout-password-updates";

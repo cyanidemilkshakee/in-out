@@ -1,3 +1,5 @@
+param([switch]$ExportCredentials)
+
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
@@ -11,7 +13,15 @@ try {
     $servicesStopped = $true
 
     New-Item -ItemType Directory -Force -Path ".local-test-accounts" | Out-Null
-    docker compose --profile demo run --build --rm --no-deps demo-seed
+    $seedArgs = @("compose", "--profile", "demo", "run", "--build", "--rm", "--no-deps")
+    if ($ExportCredentials) {
+        $seedArgs += @("-e", "DEMO_EXPORT_CREDENTIALS=true")
+        if (-not $IsWindows -and (Get-Command id -ErrorAction SilentlyContinue)) {
+            chmod 700 .local-test-accounts
+            $seedArgs += @("--user", "$(id -u):$(id -g)")
+        }
+    }
+    docker @seedArgs demo-seed
     $seedExitCode = $LASTEXITCODE
 }
 finally {

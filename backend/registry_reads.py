@@ -10,7 +10,7 @@ from config import settings
 from critical_entry_restrictions import entry_restrictions_for_subjects
 from data_limits import bounded_rows
 from models import AccessPermission, Checkpoint, HardwareAsset, Movement, Person, PresenceState, Subject
-from movement_analytics import FACILITY_ZONE, build_activity_days
+from movement_analytics import FACILITY_ZONE, average_worked_hours, build_activity_days
 from movement_history import canonical_movement_filter, movement_history
 from subject_metadata import current_subject_metadata
 from zone_access import checkpoint_zone_condition, subject_zone_condition
@@ -144,6 +144,26 @@ async def registry_trend(db, kind, days, end, zone_ids=None, *, employee_events=
             "startAt": start.isoformat(), "endAt": end.isoformat()}
 
 
+async def registry_overview(db, kind, days, zone_ids, *, now=None, overview_activity=None):
+    now = now or datetime.now(timezone.utc)
+    metadata = case((Subject.kind == "hardware", HardwareAsset.data), else_=Person.data)
+    counter_filters = [Subject.kind == kind]
+    if zone_ids is not None:
+        counter_filters.append(subject_zone_condition(zone_ids))
+    counters = (await db.execute(select(func.count().label("total"),
+        func.count().filter(PresenceState.state == "inside").label("inside"),
+        func.count().filter(metadata["status"].astext == "pending_approval").label("pending"),
+        func.count().filter(metadata["status"].astext == "pre_approved").label("preApproved"),
+        func.count().filter(metadata["status"].astext == "restricted").label("restricted"))
+        .select_from(Subject).outerjoin(Person, Person.subject_id == Subject.id)
+        .outerjoin(HardwareAsset, HardwareAsset.subject_id == Subject.id)
+        .outerjoin(AccessPermission, AccessPermission.subject_id == Subject.id)
+        .outerjoin(PresenceState, PresenceState.subject_id == Subject.id)
+        .where(*counter_filters))).mappings().one()
+    return {"summary": {key: int(value or 0) for key, value in counters.items()},
+            "trend": await registry_trend(db, kind, days, now, zone_ids, employee_events=overview_activity)}
+
+
 async def registry_page(db, *, kind, limit, offset, search, days, sort_key, sort_direction, include_overview,
                         zone_ids=None, include_related=True):
     conditions = subject_search_conditions(kind, search)
@@ -173,8 +193,7 @@ async def registry_page(db, *, kind, limit, offset, search, days, sort_key, sort
                 for subject_id in ids}
         else:
             sorted_activity = await employee_activity_rows(db, ids, activity_start, now, zone_ids=zone_ids)
-        averages = {subject_id: round(sum(day["workedHours"] for day in build_activity_days(events, activity_start, now)) / days, 2)
-                    if events else None for subject_id, events in sorted_activity.items()}
+        averages = {subject_id: average_worked_hours(events, activity_start, now, days) for subject_id, events in sorted_activity.items()}
         ids.sort(key=lambda subject_id: (averages[subject_id] if averages[subject_id] is not None else -1, subject_id),
                  reverse=sort_direction == "desc")
         selected = ids[offset:offset + limit]
@@ -218,11 +237,10 @@ async def registry_page(db, *, kind, limit, offset, search, days, sort_key, sort
         else:
             activity = await employee_activity_rows(db, ids, activity_start, now, zone_ids=zone_ids)
         for subject_id, events in activity.items():
-            day_data = build_activity_days(events, activity_start, now)
             if include_related:
-                activity_days[subject_id] = day_data[-1:]
+                activity_days[subject_id] = build_activity_days(events, activity_start, now)[-1:]
             if sorted_activity is None:
-                averages[subject_id] = round(sum(day["workedHours"] for day in day_data) / days, 2) if events else None
+                averages[subject_id] = average_worked_hours(events, activity_start, now, days)
     result = {"kind": kind, "people": documents if kind != "hardware" else [],
               "hardwareAssets": documents if kind == "hardware" else [], "movements": [movement_document(row) for row in latest],
               "activityDays": activity_days, "averages": {subject_id: averages.get(subject_id) for subject_id in ids},
@@ -232,21 +250,7 @@ async def registry_page(db, *, kind, limit, offset, search, days, sort_key, sort
                       *([Checkpoint.zone_id.in_(zone_ids)] if zone_ids is not None else []))
                   .order_by(Checkpoint.zone_id, Checkpoint.number))).all()] if include_related else []}
     if include_overview:
-        counter_filters = [Subject.kind == kind]
-        if zone_ids is not None:
-            counter_filters.append(subject_zone_condition(zone_ids))
-        counters = (await db.execute(select(func.count().label("total"),
-            func.count().filter(PresenceState.state == "inside").label("inside"),
-            func.count().filter(metadata["status"].astext == "pending_approval").label("pending"),
-            func.count().filter(metadata["status"].astext == "pre_approved").label("preApproved"),
-            func.count().filter(metadata["status"].astext == "restricted").label("restricted"))
-            .select_from(Subject).outerjoin(Person, Person.subject_id == Subject.id)
-            .outerjoin(HardwareAsset, HardwareAsset.subject_id == Subject.id)
-            .outerjoin(AccessPermission, AccessPermission.subject_id == Subject.id)
-            .outerjoin(PresenceState, PresenceState.subject_id == Subject.id)
-            .where(*counter_filters))).mappings().one()
-        result.update(summary={key: int(value or 0) for key, value in counters.items()},
-                      trend=await registry_trend(db, kind, days, now, zone_ids, employee_events=overview_activity))
+        result.update(await registry_overview(db, kind, days, zone_ids, now=now, overview_activity=overview_activity))
     return result
 
 

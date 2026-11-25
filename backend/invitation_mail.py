@@ -59,6 +59,8 @@ def _validate_mail_configuration() -> None:
         raise HTTPException(503, "The invitation application URL must be a valid HTTPS origin (HTTP is allowed for localhost development).") from error
     if settings.INVITE_SMTP_SSL and settings.INVITE_SMTP_STARTTLS:
         raise HTTPException(503, "Invitation email security settings are invalid.")
+    if not (settings.INVITE_SMTP_SSL or settings.INVITE_SMTP_STARTTLS):
+        raise HTTPException(503, "Invitation email requires either TLS or STARTTLS.")
     if settings.INVITE_SMTP_AUTH and not (settings.INVITE_SMTP_USER and settings.INVITE_SMTP_PASSWORD):
         raise HTTPException(503, "Invitation email credentials are not configured.")
 

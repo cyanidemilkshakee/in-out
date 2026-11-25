@@ -10,6 +10,24 @@ const MASTER_ADMIN_PAGES = new Set([
   "/admin/entry-restrictions",
 ])
 
+function documentResponse(request: Request) {
+  const nonce = btoa(crypto.randomUUID());
+  const development = process.env.NODE_ENV === "development";
+  const policy = [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${development ? " 'unsafe-eval'" : ""}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    development ? "connect-src 'self' ws: wss:" : "connect-src 'self'",
+    "frame-ancestors 'none'", "object-src 'none'", "base-uri 'self'",
+  ].join("; ");
+  const headers = new Headers(request.headers);
+  headers.set("Content-Security-Policy", policy);
+  const response = NextResponse.next({ request: { headers } });
+  response.headers.set("Content-Security-Policy", policy);
+  return response;
+}
+
 export default auth((req) => {
   const session = req.auth as { access_token?: string; roles?: unknown } | null
   const isLoggedIn = !!session?.access_token
@@ -31,10 +49,10 @@ export default auth((req) => {
     if (isLoggedIn) {
       // An administrator with an expired/locked step-up session must be able
       // to reach the sign-in page for a fresh Keycloak authentication.
-      if (isAdmin && isUserManagementStepUpLogin) return null
+      if (isAdmin && isUserManagementStepUpLogin) return documentResponse(req)
       return NextResponse.redirect(new URL(home, req.url))
     }
-    return null
+    return documentResponse(req)
   }
 
   if (!isLoggedIn && (isAdminPage || isTerminalPage)) {
@@ -54,7 +72,7 @@ export default auth((req) => {
   if (isAccessPendingPage) {
     if (!isLoggedIn) return NextResponse.redirect(new URL('/login?from=%2Faccess-pending', req.url))
     if (canUseTerminal) return NextResponse.redirect(new URL(home, req.url))
-    return null
+    return documentResponse(req)
   }
 
   if (isAdminPage && !isAdmin) {
@@ -72,7 +90,7 @@ export default auth((req) => {
     return NextResponse.redirect(new URL(isLoggedIn ? '/access-pending' : '/access-denied?area=terminal', req.url))
   }
 
-  return null
+  return documentResponse(req)
 })
 
 export const config = {

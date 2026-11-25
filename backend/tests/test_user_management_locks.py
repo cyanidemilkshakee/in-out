@@ -5,7 +5,6 @@ import os
 import time
 import unittest
 import uuid
-import httpx
 from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 from auth import verify_admin_request
@@ -105,16 +104,17 @@ class UserManagementLockTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(waiting, 3)
             self.assertEqual(rejected.exception.status_code, 401)
 
-    async def test_password_user_creation_is_disabled_without_provider_or_assignment_writes(self):
+    async def test_incomplete_password_user_creation_request_does_not_write_provider_or_assignment(self):
         claims = {"sub": "admin-a", "realm_access": {"roles": ["master-admin"]}}
         self.app.include_router(keycloak_admin.router)
         self.app.dependency_overrides[verify_admin_request] = lambda: claims
         headers = {"Authorization": "Bearer synthetic-bearer"}
-        with patch("routers.keycloak_admin._request", new=AsyncMock()) as provider, \
+        with patch("routers.keycloak_admin._admin_service_token", new=AsyncMock(return_value="fixture-service-token")), \
+             patch("routers.keycloak_admin._request", new=AsyncMock()) as provider, \
              patch("routers.keycloak_admin._replace_roles", new=AsyncMock()) as roles:
             response = await self.client.post("/v1/keycloak/users", headers=headers, json={
                 "username": "new-operator", "password": "test-only-password", "roles": ["operator"], "checkpointId": "cp-main"})
-        self.assertEqual(response.status_code, 410, response.text)
+        self.assertEqual(response.status_code, 422, response.text)
         provider.assert_not_awaited()
         roles.assert_not_awaited()
         async with self.sessions() as db:

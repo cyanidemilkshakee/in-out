@@ -101,10 +101,11 @@ class LeanReadViewTests(unittest.IsolatedAsyncioTestCase):
             empty = MagicMock()
             empty.all.return_value = []
             db = SimpleNamespace(scalar=AsyncMock(return_value=1), scalars=AsyncMock(side_effect=[records, empty, empty]))
+            entry = datetime.now(timezone.utc) - timedelta(days=3)
+            movements = {"employee-1": [("entry", entry), ("exit", entry + timedelta(hours=42))]}
             with patch("registry_reads.entry_restrictions_for_subjects", new=AsyncMock(return_value={})), \
-                 patch("registry_reads.employee_activity_rows", new=AsyncMock(return_value={"employee-1": [("entry", datetime.now(timezone.utc))]})), \
-                 patch("registry_reads.build_activity_days", return_value=[{"date": "2026-11-05", "workedHours": 6, "sessions": []}]):
-                result = await registry_page(db, kind="employee", limit=25, offset=0, search=None, days=1,
+                 patch("registry_reads.employee_activity_rows", new=AsyncMock(return_value=movements)):
+                result = await registry_page(db, kind="employee", limit=25, offset=0, search=None, days=7,
                     sort_key="name", sort_direction="asc", include_overview=False, zone_ids=["a"], include_related=include_related)
             return result, db.scalars.await_count
         full, full_queries = await read(True)

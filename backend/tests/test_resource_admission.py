@@ -6,6 +6,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlparse
 
@@ -147,16 +148,18 @@ class ResourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
         scope = {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}}
         claims = {"sub": "admin", "exp": time.time() + 300, "realm_access": {"roles": ["zone-admin"]}}
         request = Request(scope, receive=AsyncMock(return_value={"type": "http.request"}))
-        with patch("routers.presence.acquire_stream_lease", new=AsyncMock(return_value="lease")), \
+        lease = SimpleNamespace(expires_at=time.time() + 300)
+        with patch("routers.presence.acquire_stream_lease", new=AsyncMock(return_value=lease)), \
              patch("routers.presence.release_stream_lease", new=AsyncMock()) as release, \
              patch("routers.presence.renew_stream_lease", new=AsyncMock(side_effect=[True, False])) as renew, \
+             patch("routers.presence.assert_token_active", new=AsyncMock()), \
              patch("routers.presence.subscribe_presence", subscription), \
              patch("routers.presence.anyio.sleep", next_renewal):
             response = await presence.stream_presence(request, claims)
             await asyncio.wait_for(response(scope, AsyncMock(), send), timeout=1)
         self.assertEqual(renew.await_count, 2)
         self.assertEqual(closed, [True])
-        release.assert_awaited_once_with("lease")
+        release.assert_awaited_once_with(lease)
 
     async def test_subscribe_failure_still_closes_pubsub(self):
         pubsub = Mock(subscribe=AsyncMock(side_effect=RuntimeError("subscription failure")),

@@ -4,8 +4,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import String, select, exc, or_
-from sqlalchemy.dialects.postgresql import array
+from sqlalchemy import select, exc, or_
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,7 +25,7 @@ from access_validation import (validate_window, validate_permission_window, vali
     require_registered_checkpoint, validate_registered_checkpoints, validate_registered_zones)
 from subject_metadata import current_subject_metadata
 from registry_validation import is_barcode_conflict
-from zone_access import (admin_zone_ids, require_checkpoint_scope,
+from zone_access import (admin_zone_ids, permission_request_zone_condition, require_checkpoint_scope,
     require_subject_scope, require_subject_grant_scope, subject_zone_condition, validate_zone_subset)
 logger = logging.getLogger(__name__)
 
@@ -195,8 +194,6 @@ async def grant_permission(
             payload.requested_zones = checkpoint_zones
     elif payload.request_type == "zone_access" and not has_master_admin_role(admin):
         raise HTTPException(422, "Zone administrators must choose explicit checkpoints")
-    if payload.subject_id:
-        await require_subject_scope(db, admin, payload.subject_id)
     if payload.request_type == "hardware_custody" and payload.carrier_id:
         await require_subject_scope(db, admin, payload.carrier_id)
         await require_subject_grant_scope(db, admin, payload.subject_id)
@@ -205,7 +202,7 @@ async def grant_permission(
         validate_zone_subset(requested_zones, allowed_zones)
         payload.requested_zones = requested_zones
     try:
-        result, signal_visitor = await apply_direct_permission(db, payload, admin.get("sub", "unknown"),
+        result, signal_visitor = await apply_direct_permission(db, payload, admin,
             known_zone_ids=allowed_zones)
         await _include_entry_restrictions(db, result)
         if signal_visitor:
@@ -644,11 +641,9 @@ async def list_permissions(
         return people, hardware, requests
 
     async def fetch_requests():
-        rows = await bounded_rows(db, select(PermissionRequestModel).where(or_(
-            PermissionRequestModel.data["requestedZones"].has_any(array(list(zone_ids), type_=String)),
-            PermissionRequestModel.data["checkpointId"].astext.in_(select(Checkpoint.id).where(Checkpoint.zone_id.in_(zone_ids))),
-            PermissionRequestModel.subject_id.in_(visible_subject_ids),
-        )).order_by(PermissionRequestModel.created_at.desc()))
+        rows = await bounded_rows(db, select(PermissionRequestModel)
+            .where(permission_request_zone_condition(zone_ids, visible_subject_ids))
+            .order_by(PermissionRequestModel.created_at.desc()))
         return [row[0].data for row in rows]
 
     people, hardware, requests = await fetch_permissions()

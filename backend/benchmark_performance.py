@@ -120,8 +120,12 @@ async def benchmark(args):
         await timed("registryComplete", lambda _: read(registry.registry_bundle))
         await timed("registryFirst25WithGlobalSummary", lambda _: read(registry.registry_bundle,
             kind="employee", days=1, limit=25, sortKey="averageHours"))
+        await timed("registryFirst25WithoutOverview", lambda _: read(registry.registry_bundle,
+            kind="employee", days=1, limit=25, sortKey="name", includeOverview=False))
+        await timed("registryOverviewOnly", lambda _: read(registry.registry_bundle,
+            kind="employee", days=1, overviewOnly=True))
         await timed("alertsComplete", lambda _: read(alerts.list_alerts, limit=min(args.alerts, 500)))
-        await timed("alertsCommandFirst50", lambda _: read(alerts.list_alerts, view="command", limit=50))
+        await timed("alertsCommandFirst50", lambda _: read(alerts.list_alerts, view="command", limit=50, includeDirectory=False))
 
         report_rows = min(args.movements, 10_000)
         report_start = now - timedelta(seconds=max(1, report_rows) * 12 + 1)

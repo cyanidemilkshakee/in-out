@@ -13,9 +13,11 @@ from models import Subject, Person, Checkpoint, PermissionRequestModel, AccessPe
 from permission_decisions import apply_permission_decision
 from schemas import SubjectCreate
 from registry_validation import validated_metadata
+from zone_access import require_subject_scope
 
 
-async def apply_direct_permission(db, payload, actor, *, known_zone_ids=None):
+async def apply_direct_permission(db, payload, administrator, *, known_zone_ids=None):
+    actor = administrator.get("sub", "unknown")
     now = datetime.now(timezone.utc)
     checkpoint_id = await require_registered_checkpoint(db, payload.checkpoint_id)
     checkpoint = await db.get(Checkpoint, checkpoint_id)
@@ -47,6 +49,7 @@ async def apply_direct_permission(db, payload, actor, *, known_zone_ids=None):
             .options(selectinload(Subject.person), selectinload(Subject.hardware)).with_for_update())
         if not subject:
             raise HTTPException(404, "Subject not found")
+        await require_subject_scope(db, administrator, subject.id)
         request_types = [kind]
         if subject.kind == "visitor" and kind == "zone_access":
             request_types.append("visitor")

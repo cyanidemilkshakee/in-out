@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
-from models import AuditEvent, OfflineScanReconciliation, Person, PresenceState, Subject
+from models import AuditEvent, OfflineScanReconciliation, PresenceState, Subject
 
 
 async def stage_offline_scan(db, *, payload, terminal_id, checkpoint_id, request_data):

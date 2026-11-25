@@ -178,6 +178,19 @@ class EventOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0] for call in deliver.await_args_list],
             ["workflow_start", "workflow_start", "workflow_signal"])
 
+    async def test_unrelated_workflow_can_run_during_another_workflows_backoff(self):
+        async with self.sessions() as db:
+            await outbox.enqueue_workflow_start(db, "backoff")
+            await outbox.enqueue_workflow_signal(db, "override-backoff", ["approved"])
+            await outbox.enqueue_workflow_start(db, "independent")
+            await db.commit()
+        deliver = AsyncMock(side_effect=[RuntimeError("isolated delivery error"), None])
+        self.assertTrue(await outbox.dispatch_one(sessions=self.sessions, deliver=deliver, lane="workflow"))
+        self.assertTrue(await outbox.dispatch_one(sessions=self.sessions, deliver=deliver, lane="workflow"))
+        self.assertFalse(await outbox.dispatch_one(sessions=self.sessions, deliver=deliver, lane="workflow"))
+        self.assertEqual([call.args[1]["workflowId"] for call in deliver.await_args_list],
+            ["override-backoff", "override-independent"])
+
     async def test_presence_progresses_during_stalled_temporal_delivery_and_replay_stays_complete(self):
         async with self.sessions() as db:
             workflow = await outbox.enqueue_workflow_start(db, "stalled-request")

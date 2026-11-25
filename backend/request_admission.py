@@ -17,6 +17,7 @@ class RequestAdmissionMiddleware:
     def __init__(self, app):
         self.app = app
         self.active = 0
+        self.active_exports = 0
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope.get("path") == "/health/live":
@@ -24,17 +25,21 @@ class RequestAdmissionMiddleware:
         # Event-loop-local admission has no wait queue. It bounds body readers
         # and application/authentication work through final response delivery.
         # Long-lived streams release at their headers and use distributed leases.
-        if self.active >= settings.REQUEST_ADMISSION_CONCURRENCY:
+        is_export = scope.get("method") == "GET" and scope.get("path", "").rstrip("/") == "/v1/exports"
+        export_limit = min(settings.EXPORT_ADMISSION_CONCURRENCY, max(1, settings.REQUEST_ADMISSION_CONCURRENCY - 1))
+        if self.active >= settings.REQUEST_ADMISSION_CONCURRENCY or (is_export and self.active_exports >= export_limit):
             detail = "Request capacity exhausted"
             return await JSONResponse(error_body(503, detail), 503,
                                       headers={"Retry-After": "1"})(scope, receive, send)
         self.active += 1
+        self.active_exports += is_export
         released = False
 
         def release():
             nonlocal released
             if not released:
                 self.active -= 1
+                self.active_exports -= is_export
                 released = True
 
         async def admitted_send(message):

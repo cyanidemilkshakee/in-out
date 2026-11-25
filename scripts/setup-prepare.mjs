@@ -1,9 +1,12 @@
 // Prepare a local install: install locked Node dependencies, create .env when
-// missing, fill blank generated secrets, and synchronize default local URLs.
+// missing, prompt once for optional SMTP, fill secrets, and sync URLs.
 import { randomBytes } from "node:crypto";
-import { constants, copyFileSync, existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
+import { emitKeypressEvents } from "node:readline";
+import { createInterface } from "node:readline/promises";
+import { stdin, stdout } from "node:process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,16 +19,228 @@ const featureSecrets = {
   gateway: ["KONG_IDENTITY_SECRET", "KONG_TERMINAL_SECRET"],
   auth: ["AUTH_SECRET"],
   keycloak: ["KEYCLOAK_CLIENT_SECRET", "KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD", "KEYCLOAK_PASSWORD_UPDATE_CLIENT_SECRET"],
+  "keycloak-admin": ["KEYCLOAK_ADMIN_SERVICE_CLIENT_SECRET"],
   invitations: ["KEYCLOAK_INVITE_CLIENT_SECRET"],
 };
 
-function initializeEnvironmentFile() {
-  if (existsSync(environmentFile)) {
-    console.log(".env already exists; leaving it unchanged.");
+async function initializeEnvironmentFile() {
+  let created = false;
+  try {
+    await writeFile(environmentFile, await readFile(exampleFile), { flag: "wx", mode: 0o600 });
+    created = true;
+    console.log("Created .env from .env.example.");
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  const file = await open(environmentFile, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const info = await file.stat();
+    if (!info.isFile()) throw new Error(".env must be a regular file.");
+    if (process.platform !== "win32" && (info.mode & 0o777) !== 0o600) await file.chmod(0o600);
+  } finally {
+    await file.close();
+  }
+  return created;
+}
+
+function readEnvValue(source, key) {
+  const line = source.split(/\r?\n/).find(item => item.startsWith(key + "="));
+  if (!line) return "";
+  let value = line.slice(key.length + 1).trim();
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+    return value.slice(1, -1).replace(/\\'/g, "'");
+  }
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return value.slice(1, -1);
+    }
+  }
+  return value.replace(/\s+#.*$/, "").trim();
+}
+
+function envValue(value) {
+  return value ? "'" + value.replace(/'/g, "\\'") + "'" : "";
+}
+
+async function writeEnvironmentValues(values) {
+  const source = await readFile(environmentFile, "utf8");
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  let result = source;
+  const missing = [];
+  for (const [key, value] of Object.entries(values)) {
+    const line = key + "=" + envValue(value);
+    const pattern = new RegExp("^" + key + "=[^\\r\\n]*", "m");
+    if (pattern.test(result)) result = result.replace(pattern, line);
+    else missing.push(line);
+  }
+  if (missing.length) {
+    if (result && !result.endsWith("\n")) result += newline;
+    result += missing.join(newline) + newline;
+  }
+  const temporaryFile = path.join(repositoryRoot, ".env." + randomBytes(16).toString("hex") + ".tmp");
+  try {
+    await writeFile(temporaryFile, result, { flag: "wx", mode: 0o600 });
+    await rename(temporaryFile, environmentFile);
+  } finally {
+    await rm(temporaryFile, { force: true });
+  }
+}
+
+async function promptSecret(label) {
+  const input = stdin;
+  if (!input.isTTY || typeof input.setRawMode !== "function") {
+    throw new Error("SMTP password entry requires an interactive terminal.");
+  }
+  const wasRaw = input.isRaw;
+  emitKeypressEvents(input);
+  input.setRawMode(true);
+  input.resume();
+  stdout.write(label);
+  return new Promise((resolve, reject) => {
+    let value = "";
+    const finish = (error) => {
+      input.off("keypress", onKeypress);
+      input.setRawMode(wasRaw);
+      input.pause();
+      stdout.write("\n");
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const onKeypress = (character, key = {}) => {
+      if (key.ctrl && key.name === "c") {
+        finish(new Error("SMTP setup cancelled."));
+        return;
+      }
+      if (key.name === "return" || key.name === "enter") {
+        finish();
+        return;
+      }
+      if (key.name === "backspace") {
+        const chars = Array.from(value);
+        if (chars.length) {
+          chars.pop();
+          value = chars.join("");
+          stdout.write("\b \b");
+        }
+        return;
+      }
+      if (character && !key.ctrl && !key.meta && character >= " ") {
+        value += character;
+        stdout.write("*");
+      }
+    };
+    input.on("keypress", onKeypress);
+  });
+}
+
+async function configureSmtpInteractively() {
+  if (!stdin.isTTY || !stdout.isTTY) {
+    console.log("Skipping optional SMTP prompts because no interactive terminal is available.");
     return;
   }
-  copyFileSync(exampleFile, environmentFile, constants.COPYFILE_EXCL);
-  console.log("Created .env from .env.example.");
+
+  const source = await readFile(environmentFile, "utf8");
+  const current = Object.fromEntries([
+    "KEYCLOAK_SMTP_HOST",
+    "KEYCLOAK_SMTP_PORT",
+    "KEYCLOAK_SMTP_FROM",
+    "KEYCLOAK_SMTP_FROM_DISPLAY_NAME",
+    "KEYCLOAK_SMTP_AUTH",
+    "KEYCLOAK_SMTP_USER",
+    "KEYCLOAK_SMTP_PASSWORD",
+    "KEYCLOAK_SMTP_STARTTLS",
+    "KEYCLOAK_SMTP_SSL",
+  ].map(key => [key, readEnvValue(source, key)]));
+  const existingConfigured = Boolean(current.KEYCLOAK_SMTP_HOST && current.KEYCLOAK_SMTP_FROM);
+  const rl = createInterface({ input: stdin, output: stdout, crlfDelay: Infinity });
+  const answer = await rl.question(existingConfigured
+    ? "SMTP settings already exist. Update them now? [y/N] "
+    : "Configure optional SMTP for invitation and recovery email now? [y/N] ");
+  if (!/^y(es)?$/i.test(answer.trim())) {
+    rl.close();
+    console.log("Keeping current SMTP settings.");
+    return;
+  }
+
+  const ask = async (label, value, fallback = "") => {
+    const defaultValue = value || fallback;
+    const hint = defaultValue ? " [" + defaultValue + "]" : "";
+    return (await rl.question(label + hint + ": ")).trim() || defaultValue;
+  };
+  const askRequired = async (label, value, fallback = "") => {
+    let result = await ask(label, value, fallback);
+    while (!result) {
+      console.log(label + " is required.");
+      result = await ask(label, value, fallback);
+    }
+    return result;
+  };
+  const askYesNo = async (label, defaultValue) => {
+    while (true) {
+      const answer = (await rl.question(label + (defaultValue ? " [Y/n] " : " [y/N] "))).trim().toLowerCase();
+      if (!answer) return defaultValue;
+      if (["y", "yes"].includes(answer)) return true;
+      if (["n", "no"].includes(answer)) return false;
+      console.log("Enter yes or no.");
+    }
+  };
+
+  let host;
+  let port;
+  let from;
+  let fromDisplayName;
+  let auth;
+  let username;
+  let security;
+  try {
+    console.log("\nSMTP password input is hidden. Press Enter to keep an existing password.");
+    host = await askRequired("SMTP server host", current.KEYCLOAK_SMTP_HOST);
+    port = await ask("SMTP port", current.KEYCLOAK_SMTP_PORT, "587");
+    while (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+      console.log("SMTP port must be an integer from 1 to 65535.");
+      port = await ask("SMTP port", current.KEYCLOAK_SMTP_PORT, "587");
+    }
+    from = await askRequired("Permitted sender email address", current.KEYCLOAK_SMTP_FROM);
+    fromDisplayName = await ask("Sender display name", current.KEYCLOAK_SMTP_FROM_DISPLAY_NAME, "InOut Management");
+    auth = await askYesNo("Does your SMTP provider require authentication?", current.KEYCLOAK_SMTP_AUTH.toLowerCase() !== "false");
+    username = auth ? await askRequired("SMTP username", current.KEYCLOAK_SMTP_USER) : "";
+
+    const currentSecurity = current.KEYCLOAK_SMTP_SSL.toLowerCase() === "true"
+      ? "ssl"
+      : current.KEYCLOAK_SMTP_STARTTLS.toLowerCase() === "false" ? "none" : "starttls";
+    security = await ask("SMTP encryption (starttls, ssl, or none)", currentSecurity);
+    while (!["starttls", "ssl", "none"].includes(security.toLowerCase())) {
+      console.log("Choose starttls, ssl, or none.");
+      security = await ask("SMTP encryption (starttls, ssl, or none)", currentSecurity);
+    }
+  } finally {
+    rl.close();
+  }
+
+  let password = auth ? current.KEYCLOAK_SMTP_PASSWORD : "";
+  if (auth) {
+    const entered = await promptSecret("SMTP password (hidden; Enter keeps the existing value): ");
+    if (entered) password = entered;
+    while (!password) {
+      console.log("A password is required when SMTP authentication is enabled.");
+      password = await promptSecret("SMTP password (hidden): ");
+    }
+  }
+  const mode = security.toLowerCase();
+  await writeEnvironmentValues({
+    KEYCLOAK_SMTP_HOST: host,
+    KEYCLOAK_SMTP_PORT: port,
+    KEYCLOAK_SMTP_FROM: from,
+    KEYCLOAK_SMTP_FROM_DISPLAY_NAME: fromDisplayName,
+    KEYCLOAK_SMTP_AUTH: String(auth),
+    KEYCLOAK_SMTP_USER: username,
+    KEYCLOAK_SMTP_PASSWORD: password,
+    KEYCLOAK_SMTP_STARTTLS: String(mode === "starttls"),
+    KEYCLOAK_SMTP_SSL: String(mode === "ssl"),
+  });
+  console.log("SMTP settings saved to .env. Secret values are not printed.");
 }
 
 function installLockedDependencies() {
@@ -53,7 +268,11 @@ function readArguments() {
   if ((args.length !== 1 && args.length !== 2) ||
       (args.length === 2 && args[0] !== "--feature") ||
       (selected !== "all" && !Object.hasOwn(featureSecrets, selected))) {
-    throw new Error(`Usage: npm run setup:prepare | npm run env:init | npm run env:urls:sync | npm run env:secrets:generate -- [--feature ${[...Object.keys(featureSecrets), "all"].join("|")}]`);
+    const availableFeatures = [...Object.keys(featureSecrets), "all"].join("|");
+    throw new Error(
+      "Usage: npm run setup:prepare | npm run env:init | " +
+      "npm run env:urls:sync | npm run env:secrets:generate -- [--feature " + availableFeatures + "]",
+    );
   }
   return { prepare: false, initOnly: false, urlsOnly: false, feature: selected };
 }
@@ -130,7 +349,13 @@ async function generateMissingSecretsAndSyncUrls({ feature, urlsOnly }) {
   }
 
   if (filled || updatedUrlKeys.length || missingUrlKeys.length) {
-    await writeFile(environmentFile, result, { mode: 0o600 });
+    const temporaryFile = path.join(repositoryRoot, `.env.${randomBytes(16).toString("hex")}.tmp`);
+    try {
+      await writeFile(temporaryFile, result, { flag: "wx", mode: 0o600 });
+      await rename(temporaryFile, environmentFile);
+    } finally {
+      await rm(temporaryFile, { force: true });
+    }
   }
   console.log(`Filled ${filled} empty secret field(s) for ${feature}: ${filledKeys.join(", ") || "none"}. Secret values are not printed.`);
   if (feature === "all") {
@@ -145,7 +370,8 @@ async function generateMissingSecretsAndSyncUrls({ feature, urlsOnly }) {
 async function main() {
   const options = readArguments();
   if (options.prepare) installLockedDependencies();
-  initializeEnvironmentFile();
+  const environmentFileCreated = await initializeEnvironmentFile();
+  if (environmentFileCreated && (options.prepare || options.initOnly)) await configureSmtpInteractively();
   if (options.initOnly) return;
   await generateMissingSecretsAndSyncUrls(options);
 }

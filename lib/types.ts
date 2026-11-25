@@ -692,7 +692,7 @@ export type RegistryKind = "employee" | "visitor" | "hardware";
 export type RegistrySortKey = "name" | "createdAt" | "barcode" | "status" | "inside" | "owner" | "category" | "company" | "host" | "validTo" | "latestScan" | "averageHours";
 export type RegistryPageQuery = {
   kind: RegistryKind; limit: number; offset: number; search?: string; days: number;
-  sortKey?: RegistrySortKey; sortDirection?: SortDirection; includeOverview?: boolean;
+  sortKey?: RegistrySortKey; sortDirection?: SortDirection; includeOverview?: boolean; overviewOnly?: boolean;
 };
 export type RegistryTrend = {
   values: number[]; value: number; percentage: number; isUp: boolean; startAt: string; endAt: string;

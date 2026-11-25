@@ -37,7 +37,7 @@ class LateVisitorApprovalTests(unittest.IsolatedAsyncioTestCase):
             permission_before = dict((await db.get(AccessPermission, "visitor-permission")).data)
             person_before = dict((await db.get(Person, "v1")).data)
             recovered = await apply_permission_decision(db, request_id, "denied", "system", "Recovered timeout",
-                from_activity=True, expire_only=True)
+                from_activity=True)
             await db.commit()
             self.assertEqual(recovered["request"]["status"], "approved")
             self.assertEqual((await db.get(AccessPermission, "visitor-permission")).data, permission_before)

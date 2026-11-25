@@ -19,8 +19,11 @@ from routers import presence
 class PresencePrivacyTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         # Privacy fixtures mock identity/event I/O independently of admission.
-        for target in ("routers.presence.acquire_stream_lease",
-                       "routers.presence.renew_stream_lease", "routers.presence.release_stream_lease",
+        admission = patch("routers.presence.acquire_stream_lease",
+            new=AsyncMock(return_value=SimpleNamespace(expires_at=time.time() + 300)))
+        admission.start()
+        self.addCleanup(admission.stop)
+        for target in ("routers.presence.renew_stream_lease", "routers.presence.release_stream_lease",
                        "auth.enforce_behavior_admission", "token_revocation.assert_token_active"):
             admission = patch(target, new=AsyncMock(return_value=True))
             admission.start()

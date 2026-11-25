@@ -16,6 +16,9 @@ export const metadata: Metadata = {
   description: "Database-backed prototype for inbound-outbound checkpoint operations"
 };
 
+// Next adds the middleware nonce to its generated scripts at request time.
+export const dynamic = "force-dynamic";
+
 export default function RootLayout({
   children
 }: Readonly<{

@@ -5,7 +5,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -15,7 +16,7 @@ from fastapi import FastAPI
 from auth import verify_admin_request
 from database import get_read_db
 from movement_analytics import router
-from routers import exports
+from routers import audit, exports
 
 
 class AnalyticsAuthorizationTests(unittest.IsolatedAsyncioTestCase):
@@ -66,10 +67,11 @@ class AnalyticsAuthorizationTests(unittest.IsolatedAsyncioTestCase):
 class AnalyticsZoneDatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         import test_database as fixture
-        from models import Alert, AlertReview, Checkpoint, Movement, Person, PresenceState, Subject, ZoneAdminAssignment
+        from models import Alert, AlertReview, Movement, Person, PresenceState, Subject, ZoneAdminAssignment
 
         await fixture.DatabaseTests.asyncSetUp(self)
         self.app.include_router(exports.router)
+        self.app.include_router(audit.router)
         yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
         self.start = datetime.combine(yesterday, datetime.min.time(), timezone.utc) + timedelta(hours=3, minutes=30)
         self.end = self.start + timedelta(hours=8)
@@ -118,6 +120,21 @@ class AnalyticsZoneDatabaseTests(unittest.IsolatedAsyncioTestCase):
             "sub": subject, "realm_access": {"roles": [role]},
         }
 
+    async def test_revocation_persists_across_independent_primary_sessions(self):
+        from fastapi import HTTPException
+        import token_revocation
+
+        issuer = token_revocation.settings.KEYCLOAK_ISSUER
+        now = time.time()
+        claims = {"sub": "revocation-fixture", "jti": "persistent-token", "iat": now + 1, "exp": now + 120}
+        with patch.object(token_revocation, "AsyncSessionLocal", self.sessions):
+            await token_revocation.assert_token_active(claims)
+            await token_revocation.revoke_token(issuer, claims["sub"], claims["jti"], claims["exp"])
+            with self.assertRaises(HTTPException) as rejected:
+                await token_revocation.assert_token_active(claims)
+            self.assertEqual(rejected.exception.status_code, 401)
+            await token_revocation.assert_token_active({**claims, "jti": "other-token"})
+
     async def test_scoped_details_summaries_and_aggregates_exclude_other_zone(self):
         params = {"days": 1, "endAt": self.end.isoformat()}
         detail = await self.client.get("/v1/movements/employee-activity", params={**params, "subjectId": "p1"})
@@ -135,6 +152,40 @@ class AnalyticsZoneDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current["scanAnalytics"]["totalScans"], 2)
         self.assertEqual(current["scanAnalytics"]["activeInside"], 1)
         self.assertEqual(current["alertCount"], 2, "Foreign location must win over a currently shared subject")
+
+    async def test_audit_and_legacy_snapshots_apply_explicit_zone_scope(self):
+        from models import AuditEvent, PermissionRequestModel
+
+        async with self.sessions() as db:
+            for event_id, data in (
+                ("local-audit", {"checkpointId": "cp-main", "subjectId": "p1"}),
+                ("foreign-audit", {"checkpointId": "server-room", "subjectId": "p1", "reason": "Private resolution"}),
+                ("foreign-legacy-decision", {"category": "permission", "subjectId": "p1", "relatedId": "foreign-request"}),
+                ("foreign-account", {"zoneIds": ["b"], "category": "account_management", "email": "b@example.invalid"}),
+                ("local-account", {"zoneIds": ["a"], "category": "account_management", "email": "a@example.invalid"}),
+                ("global-audit", {"reason": "Global event"}),
+            ):
+                db.add(AuditEvent(id=event_id, data=data, created_at=self.start))
+            db.add(PermissionRequestModel(id="foreign-request", subject_id="p1", created_at=self.start, data={
+                "id": "foreign-request", "subjectId": "p1", "requestedZones": ["a", "b"],
+                "checkpointId": "server-room", "origin": "cross_zone_request", "targetZoneId": "b",
+                "status": "denied", "notificationDismissedAt": self.start.isoformat(),
+            }))
+            await db.commit()
+
+        for path, field in (("/v1/audit-events?includeContext=true", "items"), ("/v1/registry/bundle", "auditEvents")):
+            result = await self.client.get(path)
+            self.assertEqual(result.status_code, 200, result.text)
+            data = result.json()
+            by_id = {event["id"]: event for event in data[field]}
+            self.assertIn("local-audit", by_id)
+            self.assertNotIn("email", by_id["local-account"])
+            self.assertTrue({"foreign-audit", "foreign-account", "foreign-legacy-decision", "global-audit"}.isdisjoint(by_id))
+            self.assertNotIn("foreign-request", {request["id"] for request in data["permissionRequests"]})
+        self.authorize("master", "master-admin")
+        result = await self.client.get("/v1/audit-events")
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertIn("global-audit", {event["id"] for event in result.json()["items"]})
 
     async def test_registry_profile_hours_and_sorting_use_only_scoped_transitions(self):
         from registry_reads import registry_page

@@ -43,7 +43,7 @@ export default function PermissionManagerPage() {
   const refreshScheduler = useMemo(() => createRefreshScheduler(() => {
     if (activeRead.current) refreshPending.current = true;
     else setRevision(value => value + 1);
-  }), []);
+  }, 350, 1_500), []);
   const refresh = useCallback(async () => { setRevision(value => value + 1); }, []);
   const permissions = directory?.items ?? [];
   const people = useMemo(() => [...new Map([...(manualPage?.people ?? []), ...(otherPage?.people ?? []), ...(focusedPage?.people ?? []), ...(directory?.people ?? [])]
@@ -98,7 +98,7 @@ export default function PermissionManagerPage() {
     return () => clearTimeout(timer);
   }, [search]);
   useEffect(() => {
-    const reload = () => refreshScheduler.request();
+    const reload = () => { if (document.visibilityState === "visible") refreshScheduler.request(); };
     window.addEventListener("inout:presence-message", reload);
     window.addEventListener("inout:presence-sync", reload);
     const restore = () => { if (document.visibilityState === "visible") reload(); };
@@ -338,7 +338,9 @@ export default function PermissionManagerPage() {
         <div className={requestStyles.queueColumn}>
           <section className={requestStyles.queuePanel} aria-labelledby="manual-review-title">
             <div className={requestStyles.queueHeading}>
-              <div className={requestStyles.sectionTitle}><span className={requestStyles.reviewIcon} aria-hidden="true"><Clock3 size={20} strokeWidth={1.7} /></span><div><h2 id="manual-review-title">Manual reviews</h2><p>Terminal exceptions awaiting a decision.</p></div></div>
+              <div className={requestStyles.sectionTitle}><span className={requestStyles.reviewIcon} aria-hidden="true"><Clock3 size={20} strokeWidth={1.7} /></span><div><h2 id="manual-review-title">Manual reviews</h2>
+                {manualPage?.oldestPendingAt && <p>Oldest since <time dateTime={manualPage.oldestPendingAt}>{formatRequestDate(manualPage.oldestPendingAt)}</time></p>}
+              </div></div>
               <span className={requestStyles.queueCount}>{manualPage?.total ?? 0} pending</span>
             </div>
             <div className={`${requestStyles.reviewList} scrollable-content`}>
@@ -380,7 +382,9 @@ export default function PermissionManagerPage() {
           {(otherPendingRequests.length > 0 || (otherPage?.total ?? 0) > 0) && (
             <section className={requestStyles.queuePanel} aria-labelledby="other-pending-title">
               <div className={requestStyles.queueHeading}>
-                <h2 id="other-pending-title">Other pending permissions</h2>
+                <div><h2 id="other-pending-title">Other pending permissions</h2>
+                  {otherPage?.oldestPendingAt && <p>Oldest since <time dateTime={otherPage.oldestPendingAt}>{formatRequestDate(otherPage.oldestPendingAt)}</time></p>}
+                </div>
                 <span className={requestStyles.queueCount}>{otherPage?.total ?? 0} pending</span>
               </div>
               <div className={`${requestStyles.reviewList} scrollable-content`}>

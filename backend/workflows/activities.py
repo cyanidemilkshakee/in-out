@@ -44,7 +44,7 @@ async def _expire_request(request_id):
     from permission_decisions import apply_permission_decision, enqueue_decision
     async with async_session() as db:
         result = await apply_permission_decision(db, request_id, "denied", "system", "Approval deadline elapsed",
-            from_activity=True, expire_only=True)
+            from_activity=True)
         if result.get("auditEvent"):
             await enqueue_decision(db, result)
         await db.commit()

@@ -158,7 +158,8 @@ class AlertRuleAssignmentDatabaseTests(unittest.IsolatedAsyncioTestCase):
         now = int(datetime.now(timezone.utc).timestamp())
         with patch("auth.verify_keycloak_token", return_value={"sub": "operator", "iat": now,
                    "exp": now + 300, "jti": "assignment-operator-token",
-                   "realm_access": {"roles": ["operator"]}}):
+                   "realm_access": {"roles": ["operator"]}}), \
+             patch("token_revocation._revocation_states", new=AsyncMock(return_value=(None, False))):
             headers = {"Authorization": "Bearer synthetic-operator"}
             self.assertEqual((await self.client.get("/v1/alert-rule-assignments", headers=headers)).status_code, 403)
             self.assertEqual((await self.client.put("/v1/alert-rule-assignments/p1", json={"ruleIds": []}, headers=headers)).status_code, 403)

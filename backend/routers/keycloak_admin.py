@@ -1,13 +1,15 @@
 """Application-scoped Keycloak user administration.
 
 Keycloak remains the identity authority. This router exposes the user and role
-operations the InOut dashboard needs and forwards the signed-in administrator's
-bearer token to Keycloak's Admin REST API. Account deletion is limited to
+operations the InOut dashboard needs. Provider calls use a server-only service
+credential after InOut authorizes the signed-in administrator. Account deletion is limited to
 zone-admin and operator identities.
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -24,9 +26,9 @@ from auth import has_master_admin_role, verify_admin_request
 from config import settings
 from database import get_db
 from keycloak_http import get_keycloak_admin_client
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
-from models import AuditEvent, Checkpoint, TerminalCheckpointAssignment, ZoneAdminAssignment
+from models import AccountProvisioning, AuditEvent, Checkpoint, TerminalCheckpointAssignment, ZoneAdminAssignment
 from event_outbox import enqueue_changed
 from terminal_assignments import enqueue_checkpoint_assignment, set_checkpoint_assignment
 from token_revocation import revoke_principal_tokens
@@ -142,7 +144,7 @@ async def _admin_context(
     if not has_master_admin_role(claims):
         window = verified_user_management_window(credentials.credentials, claims, step_up, now=time.time())
         await require_unlocked_window(db, claims, window)
-    return credentials.credentials
+    return await _admin_service_token()
 
 
 def _keycloak_base() -> str:
@@ -160,6 +162,33 @@ def _realm_name() -> str:
     if marker not in settings.KEYCLOAK_ISSUER:
         raise HTTPException(status_code=503, detail="Keycloak realm is not configured")
     return settings.KEYCLOAK_ISSUER.split(marker, 1)[1].split("/", 1)[0]
+
+
+async def _admin_service_token() -> str:
+    if not settings.KEYCLOAK_ADMIN_SERVICE_CLIENT_SECRET:
+        raise HTTPException(503, "The account administration service is not configured")
+    client = get_keycloak_admin_client()
+    # Share refresh work within this HTTP client's event loop.
+    state = getattr(client, "_inout_account_admin_credentials", None)
+    if state is None:
+        state = {"lock": asyncio.Lock(), "token": "", "expires": 0.0}
+        client._inout_account_admin_credentials = state
+    async with state["lock"]:
+        if state["token"] and time.monotonic() < state["expires"]:
+            return state["token"]
+        try:
+            response = await client.post(f"{_keycloak_base()}/realms/{_realm_name()}/protocol/openid-connect/token",
+                data={"grant_type": "client_credentials", "client_id": "inout-user-admin",
+                      "client_secret": settings.KEYCLOAK_ADMIN_SERVICE_CLIENT_SECRET})
+            response.raise_for_status()
+            document = response.json()
+            token, ttl = document["access_token"], document["expires_in"]
+            if not isinstance(token, str) or not token or type(ttl) is not int or ttl <= 0:
+                raise ValueError("Invalid provider token response")
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
+            raise HTTPException(503, "The account administration service is unavailable") from error
+        state.update(token=token, expires=time.monotonic() + max(0, min(60, ttl - 15)))
+        return token
 
 
 async def _request(token: str, method: str, path: str, payload: Any = None) -> httpx.Response:
@@ -387,6 +416,57 @@ async def _find_exact_user(token: str, field: Literal["username", "email"], valu
     return matches[0] if matches else None
 
 
+async def _reserve_account(db, payload, actor_id, zone_ids) -> str:
+    username = payload.username.casefold()
+    profile = {**payload.model_dump(exclude={"password"}), "username": username, "zone_ids": sorted(zone_ids)}
+    digest = hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+    for identifier in sorted({username, payload.email}):
+        await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))"),
+            {"identity": "keycloak-user-create:" + identifier})
+    matching = (await db.scalars(select(AccountProvisioning).where(or_(
+        AccountProvisioning.username == username, AccountProvisioning.email == payload.email)))).all()
+    if matching:
+        job = matching[0]
+        if len(matching) != 1 or job.actor_id != actor_id or job.profile_digest != digest:
+            raise HTTPException(409, "An account creation with this username or email is already pending")
+    else:
+        job = AccountProvisioning(id=str(uuid.uuid4()), username=username, email=payload.email,
+            actor_id=actor_id, profile_digest=digest)
+        db.add(job)
+    job_id = job.id
+    await db.commit()
+    return job_id
+
+
+async def _prepared_provider_account(token, job, payload) -> tuple[dict[str, Any], bool]:
+    username_match, email_match = await asyncio.gather(
+        _find_exact_user(token, "username", payload.username),
+        _find_exact_user(token, "email", payload.email),
+    )
+    if username_match or email_match:
+        if not username_match or not email_match or username_match["id"] != email_match["id"]:
+            raise HTTPException(409, "An account already exists with this username or email address")
+        user_id = username_match["id"]
+        existing = True
+    else:
+        creation = await _request(token, "POST", "users", {
+            "username": payload.username, "firstName": payload.first_name, "lastName": payload.last_name,
+            "email": payload.email, "enabled": False, "emailVerified": False,
+            "attributes": {"inout_provisioning_id": [job.id]},
+            "credentials": [{"type": "password", "value": payload.password, "temporary": payload.temporary_password}],
+        })
+        user_id = creation.headers.get("Location", "").rstrip("/").rsplit("/", 1)[-1]
+        if not user_id:
+            raise HTTPException(502, "The identity service did not confirm account creation. Retry with the same account details.")
+        existing = False
+    saved = (await _request(token, "GET", f"users/{quote(user_id, safe='')}")).json()
+    attributes = saved.get("attributes", {}) if isinstance(saved, dict) else {}
+    if (not isinstance(saved, dict) or saved.get("id") != user_id or not isinstance(attributes, dict)
+            or attributes.get("inout_provisioning_id") != [job.id]):
+        raise HTTPException(409 if existing else 502, "Could not verify this account belongs to the pending creation")
+    return saved, existing
+
+
 @router.post("/users", status_code=201)
 async def create_user(payload: CreateUserRequest, token: str = Depends(_admin_context),
     db: AsyncSession = Depends(get_db), actor: dict = Depends(verify_admin_request)) -> dict[str, Any]:
@@ -412,82 +492,71 @@ async def create_user(payload: CreateUserRequest, token: str = Depends(_admin_co
         zone_ids = await validate_registered_zones(db, payload.zone_ids)
         checkpoint_id = None
 
-    for identifier in sorted({payload.username.casefold(), payload.email}):
-        await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))"),
-            {"identity": "keycloak-user-create:" + identifier})
-    existing_username, existing_email = await asyncio.gather(
-        _find_exact_user(token, "username", payload.username),
-        _find_exact_user(token, "email", payload.email),
-    )
-    if existing_username or existing_email:
-        raise HTTPException(409, "An account already exists with this username or email address")
+    job_id = await _reserve_account(db, payload, actor["sub"], zone_ids)
+    job_query = select(AccountProvisioning).where(AccountProvisioning.id == job_id).with_for_update()
+    job = await db.scalar(job_query)
+    if job is None:
+        raise HTTPException(409, "Account creation already completed. Reload the directory.")
 
-    creation = await _request(token, "POST", "users", {
-        "username": payload.username,
-        "firstName": payload.first_name,
-        "lastName": payload.last_name,
-        "email": payload.email,
-        "enabled": False,
-        "emailVerified": False,
-        "credentials": [{
-            "type": "password",
-            "value": payload.password,
-            "temporary": payload.temporary_password,
-        }],
-    })
-    location = creation.headers.get("Location", "")
-    user_id = location.rstrip("/").rsplit("/", 1)[-1]
-    if not user_id:
-        raise HTTPException(502, "Keycloak created a disabled account but did not return its ID. Inspect it before retrying.")
-
-    identity = "browser:" + user_id
-    roles: list[str] = []
-    saved: dict[str, Any] = {}
-    try:
-        roles = await _replace_roles(token, user_id, [role])
+    if job.user_id is None:
+        # Failed provider writes can be retried only against a disabled account
+        # marked with this durable reservation. No password is stored locally.
+        saved, existing = await _prepared_provider_account(token, job, payload)
+        user_id = saved["id"]
+        await _lock_user(db, user_id)
+        if saved.get("enabled") is not False:
+            raise HTTPException(409, "The pending account must be disabled before it can be prepared")
+        if existing:
+            await _request(token, "PUT", f"users/{quote(user_id, safe='')}/reset-password", {
+                "type": "password", "value": payload.password, "temporary": payload.temporary_password,
+            })
+        await _replace_roles(token, user_id, [role])
         if checkpoint_id:
-            await set_checkpoint_assignment(db, identity, checkpoint_id, actor["sub"])
-            await enqueue_checkpoint_assignment(db, identity)
+            await require_checkpoint_scope(db, actor, checkpoint_id)
+            await set_checkpoint_assignment(db, "browser:" + user_id, checkpoint_id, actor["sub"])
+            await enqueue_checkpoint_assignment(db, "browser:" + user_id)
         if zone_ids:
             await _replace_zone_assignments(db, user_id, zone_ids, actor["sub"])
-        await enqueue_changed(db)
-
-        saved_response = await _request(token, "GET", f"users/{quote(user_id, safe='')}")
-        saved = saved_response.json()
-        if not isinstance(saved, dict) or saved.get("id") != user_id:
-            raise HTTPException(502, "Keycloak returned an invalid created account")
-        await _request(token, "PUT", f"users/{quote(user_id, safe='')}", {**saved, "enabled": True})
-        saved = (await _request(token, "GET", f"users/{quote(user_id, safe='')}")).json()
-        if not isinstance(saved, dict) or saved.get("enabled") is not True:
-            raise HTTPException(502, "Keycloak did not enable the created account")
-
+        job.user_id = user_id
         now = datetime.now(timezone.utc)
         db.add(AuditEvent(id=str(uuid.uuid4()), created_at=now, data={
             "category": "account_management", "action": "created_password_account",
-            "actorId": actor["sub"], "userId": user_id, "username": payload.username,
-            "email": payload.email, "role": role, "checkpointId": checkpoint_id,
-            "zoneIds": zone_ids, "temporaryPassword": payload.temporary_password,
-            "createdAt": now.isoformat(),
+            "actorId": actor["sub"], "userId": user_id, "role": role,
+            "checkpointId": checkpoint_id, "zoneIds": zone_ids, "createdAt": now.isoformat(),
         }))
+        await enqueue_changed(db)
         await db.commit()
-    except Exception as error:
-        await db.rollback()
-        cleanup_failed = False
-        try:
-            await _request(token, "DELETE", f"users/{quote(user_id, safe='')}")
-        except Exception:
-            cleanup_failed = True
-            logger.exception("Failed to remove incomplete Keycloak account %s", user_id)
-            try:
-                current = (await _request(token, "GET", f"users/{quote(user_id, safe='')}")).json()
-                if isinstance(current, dict):
-                    await _request(token, "PUT", f"users/{quote(user_id, safe='')}", {**current, "enabled": False})
-            except Exception:
-                logger.exception("Failed to disable incomplete Keycloak account %s", user_id)
-        if cleanup_failed:
-            raise HTTPException(503, "Account creation was incomplete. The account was disabled where possible; inspect it before retrying.") from error
-        raise _recovered_failure(error, "The account changes were rolled back. Retry after confirming the directory state.") from error
+        job = await db.scalar(job_query)
+        if job is None:
+            raise HTTPException(409, "Account creation already completed. Reload the directory.")
 
+    user_id = job.user_id
+    await _lock_user(db, user_id)
+    if checkpoint_id:
+        await require_checkpoint_scope(db, actor, checkpoint_id)
+        assignment = await db.get(TerminalCheckpointAssignment, "browser:" + user_id)
+        if assignment is None or assignment.checkpoint_id != checkpoint_id:
+            raise HTTPException(409, "The pending account assignment changed. Review the account before retrying.")
+    else:
+        saved_zones = set((await db.scalars(select(ZoneAdminAssignment.zone_id)
+            .where(ZoneAdminAssignment.admin_subject == user_id))).all())
+        if saved_zones != set(zone_ids):
+            raise HTTPException(409, "The pending account zones changed. Review the account before retrying.")
+    path = f"users/{quote(user_id, safe='')}"
+    saved, roles = await asyncio.gather(_request(token, "GET", path), _user_roles(token, user_id))
+    saved = saved.json()
+    if (not isinstance(saved, dict) or saved.get("id") != user_id or roles != [role]
+            or saved.get("username", "").casefold() != payload.username.casefold()
+            or saved.get("email", "").casefold() != payload.email):
+        raise HTTPException(409, "The pending account changed. Review it before retrying.")
+    if saved.get("enabled") is not True:
+        await _request(token, "PUT", path, {**saved, "enabled": True})
+        saved = (await _request(token, "GET", path)).json()
+        if not isinstance(saved, dict) or saved.get("enabled") is not True:
+            raise HTTPException(502, "The identity service did not enable the account. Retry with the same details.")
+    await db.delete(job)
+    await enqueue_changed(db)
+    await db.commit()
     return _user_summary(saved, roles, checkpoint_id,
         can_manage_user(master_admin, roles), zone_ids if role == "zone-admin" else [])
 

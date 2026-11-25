@@ -37,10 +37,11 @@ Keep `.env` out of Git. It contains database, Redis, gateway, Keycloak and app s
 From the repository root, run:
 
 ```text
+npm run env:secrets:generate -- --feature keycloak-admin
 npm run deploy:shared
 ```
 
-This checks the HTTPS origins and hostnames, builds and starts the existing private services, applies and verifies Keycloak callback and app sign-in settings, stops the loopback maintenance gateway, and then starts Caddy with both Compose files. It preserves named data volumes. On an update, it stops the existing Caddy edge while the new app and identity configuration is checked. If a check fails, public traffic remains stopped; fix `.env` or the Keycloak setup and rerun the command.
+The deployment checks HTTPS origins, hostnames, and credentials before refreshing the base images and building the private stack. On an update, the existing Caddy edge continues serving during the build. The cutover starts the prebuilt services, verifies the Keycloak account administration service and sign-in configuration, closes the maintenance gateway, and starts Caddy. Named data volumes are preserved. A failed cutover keeps the public edge closed until its configuration can be verified.
 
 After an intentional stop, the normal start command is:
 

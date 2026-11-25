@@ -9,6 +9,10 @@ const roles = ["manage-account", "view-profile", "delete-account"].map((name) =>
 
 test("local identity commands stay on loopback, preserve the public Host and never follow credential redirects", async () => {
   const previousFetch = globalThis.fetch;
+  const previousOrigin = process.env.KEYCLOAK_ADMIN_ORIGIN;
+  const previousPublicUrl = process.env.KEYCLOAK_PUBLIC_URL;
+  process.env.KEYCLOAK_ADMIN_ORIGIN = "http://auth.localhost:1009";
+  process.env.KEYCLOAK_PUBLIC_URL = "http://auth.localhost:1005";
   const requests = [];
   globalThis.fetch = async (url, init) => { requests.push({ url: new URL(url), init }); return new Response(); };
   try {
@@ -21,10 +25,14 @@ test("local identity commands stay on loopback, preserve the public Host and nev
     assert.equal(requests[0].init.headers.get("Authorization"), "Bearer local-test-token");
     assert.equal(requests[0].init.redirect, "manual");
     for (const url of ["http://attacker.invalid/token", "https://auth.localhost:1009/token", "http://user:password@auth.localhost:1009/token"]) {
-      assert.throws(() => localKeycloakRequest(url), /credentials must stay/);
+      assert.throws(() => localKeycloakRequest(url), /credentials must use the configured/);
     }
     assert.equal(requests.length, 1);
   } finally {
+    if (previousOrigin === undefined) delete process.env.KEYCLOAK_ADMIN_ORIGIN;
+    else process.env.KEYCLOAK_ADMIN_ORIGIN = previousOrigin;
+    if (previousPublicUrl === undefined) delete process.env.KEYCLOAK_PUBLIC_URL;
+    else process.env.KEYCLOAK_PUBLIC_URL = previousPublicUrl;
     globalThis.fetch = previousFetch;
   }
 });
@@ -46,14 +54,13 @@ test("same-named realm or other-client roles cannot be used for the repair", () 
   assert.throws(() => missingAccountRoles([], roles.map((role) => ({ ...role, clientRole: false })), clientId));
 });
 
-test("application roles grant self-service access while only zone admins receive user-management access", () => {
+test("application roles grant account self-service without native user-management access", () => {
   const realm = JSON.parse(readFileSync(new URL("../keycloak/realm-inout.json", import.meta.url), "utf8"));
   const zoneAdmin = realm.roles.realm.find((candidate) => candidate.name === "zone-admin");
   const operator = realm.roles.realm.find((candidate) => candidate.name === "operator");
   assert.equal(zoneAdmin.composite, true);
   assert.deepEqual(zoneAdmin.composites, { client: {
     account: ["manage-account", "view-profile"],
-    "realm-management": ["manage-users", "query-users", "view-users", "view-realm"],
   } });
   assert.equal(operator.composite, true);
   assert.deepEqual(operator.composites, { client: { account: ["manage-account", "view-profile"] } });
@@ -157,17 +164,15 @@ test("failed scope installation leaves full scope enabled", async () => {
   assert.equal(client.fullScopeAllowed, true);
 });
 
-test("frontend scope validation retains application, account and delegated administrator claims", () => {
+test("frontend scope validation accepts application and account roles while rejecting native management roles", () => {
   const token = { realm_access: { roles: ["zone-admin", "operator"] }, resource_access: {
     account: { roles: ["manage-account", "view-profile"] },
     "realm-management": { roles: ["manage-users", "query-users", "view-users", "view-realm"] },
   } };
-  assert.deepEqual(missingFrontendRoleClaims(token, ["zone-admin"]), []);
-  assert.deepEqual(missingFrontendRoleClaims(token, ["operator"]), []);
+  assert.deepEqual(missingFrontendRoleClaims(token, ["zone-admin"]), ["realm-management:unexpected-browser-roles"]);
+  assert.deepEqual(missingFrontendRoleClaims(token, ["operator"]), ["realm-management:unexpected-browser-roles"]);
   const withoutManagement = { ...token, resource_access: { account: token.resource_access.account } };
   assert.deepEqual(missingFrontendRoleClaims(withoutManagement, ["operator"]), []);
-  assert.deepEqual(missingFrontendRoleClaims(withoutManagement, ["zone-admin"]), [
-    "realm-management:manage-users", "realm-management:query-users", "realm-management:view-users", "realm-management:view-realm",
-  ]);
+  assert.deepEqual(missingFrontendRoleClaims(withoutManagement, ["zone-admin"]), []);
   assert.deepEqual(missingFrontendRoleClaims({}, ["operator"]), ["realm:operator", "account:manage-account", "account:view-profile"]);
 });

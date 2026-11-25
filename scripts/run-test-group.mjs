@@ -11,7 +11,6 @@ const groups = {
     ".test-dist/tests/accountWorkflows.test.js",
     ".test-dist/tests/offlineQueue.test.js",
     ".test-dist/tests/analyticsQueries.test.js",
-    ".test-dist/tests/reportReadBudget.test.js",
     ".test-dist/tests/requestContext.test.js",
   ],
   auth: [

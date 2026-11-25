@@ -25,9 +25,9 @@ class Settings(BaseSettings):
     KEYCLOAK_ISSUER: str = "http://auth.localhost:1005/realms/inout"
 
     KEYCLOAK_JWKS_BASE: str = ""
-    # Internal Keycloak origin for the Admin REST API. This is only used with
-    # the current administrator's validated bearer token.
+    # Internal-only Keycloak origin and account administration service client.
     KEYCLOAK_ADMIN_BASE: str = ""
+    KEYCLOAK_ADMIN_SERVICE_CLIENT_SECRET: str = ""
     # Server-only client used by the public invite-accept endpoint. It is
     # deliberately separate from the browser OIDC client.
     KEYCLOAK_INVITE_CLIENT_ID: str = "inout-invitations"
@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     BEHAVIOR_FAILURES_PER_MINUTE: int = Field(default=20, ge=5, le=1000)
     BEHAVIOR_UNKNOWN_BARCODES_PER_MINUTE: int = Field(default=30, ge=5, le=1000)
     REQUEST_ADMISSION_CONCURRENCY: int = Field(default=64, ge=1, le=1024)
+    EXPORT_ADMISSION_CONCURRENCY: int = Field(default=2, ge=1, le=16)
     REQUEST_BODY_DEADLINE_SECONDS: float = Field(default=30, gt=0, le=120)
     PRESENCE_STREAMS_PER_PRINCIPAL: int = Field(default=3, ge=1, le=20)
     PRESENCE_STREAMS_GLOBAL: int = Field(default=128, ge=1, le=2048)

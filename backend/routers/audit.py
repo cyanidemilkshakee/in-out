@@ -8,15 +8,15 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import String, select, func, or_
-from sqlalchemy.dialects.postgresql import array
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_read_db
 from data_limits import bounded_rows
-from models import AuditEvent, Checkpoint, PermissionRequestModel, Person, Subject
-from auth import verify_admin_request
-from zone_access import admin_zone_ids, subject_zone_condition
+from models import AuditEvent, PermissionRequestModel, Person, Subject
+from auth import has_master_admin_role, verify_admin_request
+from zone_access import (admin_zone_ids, audit_event_document, audit_zone_condition,
+                         permission_request_zone_condition, subject_zone_condition)
 
 router = APIRouter(prefix="/v1/audit-events", tags=["audit"])
 
@@ -40,12 +40,10 @@ async def list_audit_events(
     Optional ?category= filters on the JSONB data->>'category' field.
     """
     zone_ids = await admin_zone_ids(db, actor)
-    scope = or_(
-        AuditEvent.data["zoneId"].astext.in_(zone_ids),
-        AuditEvent.data["checkpointId"].astext.in_(select(Checkpoint.id).where(Checkpoint.zone_id.in_(zone_ids))),
-        AuditEvent.data["subjectId"].astext.in_(
-            select(Subject.id).where(subject_zone_condition(zone_ids)).correlate(None)),
-    )
+    master_admin = has_master_admin_role(actor)
+    subject_scope = subject_zone_condition(zone_ids)
+    visible_subjects = select(Subject.id).where(subject_scope).correlate(None)
+    scope = audit_zone_condition(AuditEvent.data, zone_ids, visible_subjects, master_admin=master_admin)
     q = select(AuditEvent).where(scope)
     count_q = select(func.count()).select_from(AuditEvent).where(scope)
 
@@ -73,27 +71,17 @@ async def list_audit_events(
     events = rows_res.scalars().all()
 
     response = {
-        "items":  [
-            {
-                **(e.data or {}),
-                "id": e.id,
-                "createdAt": (e.data or {}).get("createdAt") or (
-                    e.created_at.isoformat() if e.created_at else None
-                ),
-            }
-            for e in events
-        ],
+        "items": [audit_event_document(event, master_admin=master_admin) for event in events],
         "total":  total,
         "limit":  limit,
         "offset": offset,
     }
     if includeContext:
-        visible_subjects = select(Subject.id).where(subject_zone_condition(zone_ids)).correlate(None)
         subject_rows = await bounded_rows(db,
             select(Subject.id, Subject.barcode, Subject.kind,
                    Person.data["name"].astext, Person.data["status"].astext)
             .join(Person, Person.subject_id == Subject.id)
-            .where(Subject.kind.in_(("employee", "visitor")), subject_zone_condition(zone_ids))
+            .where(Subject.kind.in_(("employee", "visitor")), subject_scope)
             .order_by(Subject.id))
         response["people"] = [
             {"id": subject_id, "barcode": barcode, "type": kind,
@@ -105,12 +93,7 @@ async def list_audit_events(
             select(PermissionRequestModel.data)
             .where(PermissionRequestModel.data["status"].astext.in_(("approved", "denied")))
             .where(PermissionRequestModel.data["notificationDismissedAt"].astext.is_not(None))
-            .where(or_(
-                PermissionRequestModel.data["requestedZones"].has_any(array(list(zone_ids), type_=String)),
-                PermissionRequestModel.data["checkpointId"].astext.in_(
-                    select(Checkpoint.id).where(Checkpoint.zone_id.in_(zone_ids))),
-                PermissionRequestModel.subject_id.in_(visible_subjects),
-            ))
+            .where(permission_request_zone_condition(zone_ids, visible_subjects))
             .order_by(PermissionRequestModel.created_at.desc(), PermissionRequestModel.id.desc()))
         response["permissionRequests"] = [row[0] for row in requests]
     return response

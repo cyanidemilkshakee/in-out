@@ -628,18 +628,18 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(after["analytics"]["activeInside"], 1)
             self.assertEqual(after["recentMovements"][0]["id"], result["decision"]["event"]["id"])
 
-    async def test_password_user_creation_requires_invitation_and_does_not_write(self):
+    async def test_incomplete_password_user_creation_does_not_write(self):
         from routers import keycloak_admin
         self.app.include_router(keycloak_admin.router)
         headers = {"Authorization": "Bearer isolated-test-token"}
         actor = {"sub": "setup-admin", "realm_access": {"roles": ["master-admin"]}}
         self.app.dependency_overrides[verify_admin_request] = lambda: actor
-        with patch("routers.keycloak_admin._request", new=AsyncMock()) as provider:
+        with patch("routers.keycloak_admin._admin_service_token", new=AsyncMock(return_value="fixture-service-token")), \
+             patch("routers.keycloak_admin._request", new=AsyncMock()) as provider:
             response = await self.client.post("/v1/keycloak/users", headers=headers, json={
                 "username": "new-operator", "password": "Isolated9-test-password", "roles": ["operator"], "checkpointId": "server-room",
             })
-            self.assertEqual(response.status_code, 410, response.text)
-            self.assertIn("Send an invitation instead", response.json()["detail"])
+            self.assertEqual(response.status_code, 422, response.text)
             self.assertFalse(await self.durable_events("terminal_assignment"))
             provider.assert_not_awaited()
 
@@ -1379,7 +1379,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(legacy_result["_manualDeadlineDisabled"])
         async with self.sessions() as db:
             expired = await apply_permission_decision(db, req_id, "denied", "system", "Old timeout",
-                from_activity=True, expire_only=True)
+                from_activity=True)
             self.assertEqual(expired["request"]["status"], "pending")
             await db.commit()
             result = await apply_permission_decision(db, req_id, "approved", "admin", "Checked")
@@ -1459,7 +1459,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             db.add(AuditEvent(
                 id="registry-audit",
                 created_at=now,
-                data={"id": "registry-audit", "category": "permission", "action": "Granted"},
+                data={"id": "registry-audit", "category": "permission", "action": "Granted", "zoneId": "a"},
             ))
             await db.commit()
         response = await self.client.get("/v1/alerts")

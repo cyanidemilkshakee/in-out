@@ -75,11 +75,17 @@ if (!hasBootstrapAdmin) {
   throw new Error("Set KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME and KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD in .env before shared deployment.");
 }
 
+const accountSecret = process.env.KEYCLOAK_ADMIN_SERVICE_CLIENT_SECRET;
+if (!/^[A-Za-z0-9_-]{32,256}$/.test(accountSecret ?? "") ||
+    [process.env.KEYCLOAK_CLIENT_SECRET, process.env.KEYCLOAK_INVITE_CLIENT_SECRET].includes(accountSecret)) {
+  throw new Error("Generate a separate Keycloak account administration secret with npm run env:secrets:generate -- --feature keycloak-admin before deployment.");
+}
+
 function run(label, command, args) {
   console.log(`\n> ${label}`);
   const result = spawnSync(command, args, { cwd: root, stdio: "inherit", windowsHide: true });
   if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(`${label} failed with exit code ${result.status ?? 1}; public HTTPS access was not enabled.`);
+  if (result.status !== 0) throw new Error(`${label} failed with exit code ${result.status ?? 1}`);
 }
 
 console.log("Starting the shared profile. Caddy will publish ports 80 and 443 for the configured HTTPS hostnames.");
@@ -90,13 +96,14 @@ const currentCaddy = spawnSync("docker", [...composeFiles, "--profile", "shared"
 });
 if (currentCaddy.error) throw currentCaddy.error;
 if (currentCaddy.status !== 0) throw new Error("Could not inspect the current Caddy service; shared deployment was stopped.");
+run("refresh the base images and build the private stack before cutover", "docker", [...composeFiles, "build", "--pull"]);
 if (currentCaddy.stdout.trim()) run("stop the existing public proxy during the update", "docker",
   [...composeFiles, "--profile", "shared", "stop", "caddy"]);
 try {
-  run("build and start the private application stack", "docker", [...composeFiles, "up", "--build", "-d", "--wait"]);
-  run("assign and verify the Keycloak Admin REST scope used for delegated user management", process.execPath,
+  run("start the prebuilt private application stack", "docker", [...composeFiles, "up", "--no-build", "-d", "--wait"]);
+  run("configure the private Keycloak account administration service", process.execPath,
     [path.join(root, "scripts/setup-keycloak.mjs"), "--action", "account", "--apply"]);
-  run("verify delegated account and Admin REST token scopes", process.execPath,
+  run("verify the private administration service and browser token roles", process.execPath,
     [path.join(root, "scripts/setup-keycloak.mjs"), "--action", "account", "--check"]);
   run("register the HTTPS application callbacks and logout URLs", process.execPath,
     [path.join(root, "scripts/setup-keycloak.mjs"), "--action", "public-urls", "--apply"]);

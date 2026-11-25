@@ -163,15 +163,17 @@ class DataLimitsMiddleware:
                 if len(body) + len(chunk) > settings.MAX_DATA_RESPONSE_BYTES:
                     return await reject(HTTPException(413,
                         "Data response is too large; use pagination or a shorter filtered range"))
-                body.extend(chunk)
                 if message.get("more_body", False):
+                    body.extend(chunk)
                     return
                 try:
-                    await consume_data_bytes(identity, len(body))
+                    await consume_data_bytes(identity, len(body) + len(chunk))
                 except HTTPException as error:
                     return await reject(error)
+                output = b"".join((body, chunk)) if body else chunk
+                body.clear()
                 await send(start)
-                await send({"type": "http.response.body", "body": bytes(body), "more_body": False})
+                await send({"type": "http.response.body", "body": output, "more_body": False})
                 closed = True
 
             await self.app(scope, receive, guarded_send)

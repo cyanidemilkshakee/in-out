@@ -153,6 +153,32 @@ async def dashboard_analytics(
         "previousEndAt": (start - timedelta(milliseconds=1)).isoformat() if start else None}
 
 
+def _activity_intervals(events, end):
+    current_entry = None
+    last_exit = None
+    for direction, timestamp in events:
+        if direction == "entry" and current_entry is None:
+            if last_exit and timestamp - last_exit <= timedelta(hours=2) and last_exit.astimezone(FACILITY_ZONE).date() == timestamp.astimezone(FACILITY_ZONE).date():
+                yield last_exit, timestamp, "break"
+            current_entry = timestamp
+        elif direction == "exit":
+            if current_entry is not None:
+                yield current_entry, timestamp, "work"
+                current_entry = None
+            last_exit = timestamp
+    if current_entry is not None:
+        yield current_entry, end, "work"
+
+
+
+def average_worked_hours(events, start, end, days):
+    if not events:
+        return None
+    seconds = sum(max(0.0, (min(finish, end) - max(begin, start)).total_seconds())
+                  for begin, finish, kind in _activity_intervals(events, end) if kind == "work")
+    return round(seconds / (days * 3600), 2)
+
+
 def build_activity_days(events, start: datetime, end: datetime):
     """Pair approved transitions, clip intervals, and split overnight work at facility midnight."""
     days: dict[str, dict] = {}
@@ -170,20 +196,8 @@ def build_activity_days(events, start: datetime, end: datetime):
             if kind == "work":
                 day["workedHours"] += last - first
             begin = segment_end
-    current_entry = None
-    last_exit = None
-    for direction, timestamp in events:
-        if direction == "entry" and current_entry is None:
-            if last_exit and timestamp - last_exit <= timedelta(hours=2) and last_exit.astimezone(FACILITY_ZONE).date() == timestamp.astimezone(FACILITY_ZONE).date():
-                add_interval(last_exit, timestamp, "break")
-            current_entry = timestamp
-        elif direction == "exit":
-            if current_entry is not None:
-                add_interval(current_entry, timestamp, "work")
-                current_entry = None
-            last_exit = timestamp
-    if current_entry is not None:
-        add_interval(current_entry, end, "work")
+    for begin, finish, kind in _activity_intervals(events, end):
+        add_interval(begin, finish, kind)
     for day in days.values():
         day["percentage"] = min(round(day["workedHours"] / 8 * 100), 100)
     return sorted(days.values(), key=lambda day: day["date"])
@@ -256,11 +270,6 @@ async def employee_activity_summary(
 
     averages: dict[str, Optional[float]] = {}
     for employee_id, events in events_by_employee.items():
-        if not events:
-            averages[employee_id] = None
-            continue
-        activity_days = build_activity_days(events, start, end)
-        total_hours = sum(day["workedHours"] for day in activity_days)
-        averages[employee_id] = round(total_hours / days, 2)
+        averages[employee_id] = average_worked_hours(events, start, end, days)
 
     return {"averages": averages, "days": days, "startAt": start.isoformat(), "endAt": end.isoformat()}

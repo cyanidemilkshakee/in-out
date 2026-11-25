@@ -50,9 +50,8 @@ class GatewayRateIdentityTests(unittest.IsolatedAsyncioTestCase):
         patcher = patch("request_admission.record_behavior_failure", new=AsyncMock())
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.revocation_store = AsyncMock()
-        self.revocation_store.mget.return_value = (None, None)
-        patcher = patch("token_revocation.get_redis_pool", return_value=self.revocation_store)
+        self.revocation_store = AsyncMock(return_value=(None, False))
+        patcher = patch("token_revocation._revocation_states", new=self.revocation_store)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -123,11 +122,11 @@ class GatewayRateIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.callback()).status_code, 503)
 
     async def test_signed_but_revoked_tokens_cannot_select_a_quota_identity(self):
-        self.revocation_store.mget.return_value = (str(time.time()), None)
+        self.revocation_store.return_value = (time.time(), False)
         response = await self.callback()
         self.assertEqual(response.status_code, 401)
         self.assertNotIn("identity", response.json())
-        self.revocation_store.mget.assert_awaited_once()
+        self.revocation_store.assert_awaited_once()
 
     async def test_callback_does_not_grant_an_application_role(self):
         # Valid realm users may be identified for accounting, but the real

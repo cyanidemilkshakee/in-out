@@ -1,12 +1,12 @@
 """Bounded Permission Manager views; the legacy snapshot remains available."""
-from sqlalchemy import String, Text, and_, case, cast, func, literal, not_, or_, select
-from sqlalchemy.dialects.postgresql import JSONB, array
+from sqlalchemy import Text, case, cast, func, literal, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 
 from critical_entry_restrictions import entry_restrictions_for_subjects
 from models import (AccessPermission, AuditEvent, Checkpoint, CriticalEntryRestriction,
     HardwareAsset, OrganizationZone, PermissionRequestModel, Person, Subject)
 from subject_metadata import current_subject_metadata
-from zone_access import subject_zone_condition
+from zone_access import permission_request_zone_condition, subject_zone_condition
 
 
 async def _checkpoints(db, zone_ids):
@@ -108,15 +108,8 @@ async def pending_permission_page(db, zone_ids, *, limit, offset, search=None, s
                                   request_id=None, type_group=None):
     visible_subjects = select(Subject.id).where(subject_zone_condition(zone_ids)).correlate(None)
     status = PermissionRequestModel.data["status"].astext
-    in_scope = or_(
-        PermissionRequestModel.data["requestedZones"].has_any(array(list(zone_ids), type_=String)),
-        PermissionRequestModel.data["checkpointId"].astext.in_(select(Checkpoint.id).where(Checkpoint.zone_id.in_(zone_ids))),
-        PermissionRequestModel.subject_id.in_(visible_subjects))
-    cross_zone_request = func.coalesce(PermissionRequestModel.data["origin"].astext, "") == "cross_zone_request"
-    routed_to_zone = PermissionRequestModel.data["targetZoneId"].astext.in_(zone_ids)
-    filters = [func.coalesce(status, "pending").not_in(("approved", "denied")), or_(
-        and_(cross_zone_request, routed_to_zone),
-        and_(not_(cross_zone_request), in_scope))]
+    filters = [func.coalesce(status, "pending").not_in(("approved", "denied")),
+               permission_request_zone_condition(zone_ids, visible_subjects)]
     if subject_id:
         filters.append(PermissionRequestModel.subject_id == subject_id)
     if request_id:
@@ -127,11 +120,17 @@ async def pending_permission_page(db, zone_ids, *, limit, offset, search=None, s
             for field in ("subjectName", "barcode", "purpose", "operatorNote", "checkpoint"))))
     request_type = PermissionRequestModel.data["type"].astext
     manual = or_(request_type.is_(None), request_type.not_in(("visitor", "hardware_custody", "zone_access")))
+    created_at = PermissionRequestModel.created_at
     summary = (await db.execute(select(func.count().filter(manual).label("manual"),
-        func.count().filter(~manual).label("other")).where(*filters))).mappings().one()
+        func.count().filter(~manual).label("other"),
+        func.min(created_at).filter(manual).label("oldest_manual"),
+        func.min(created_at).filter(~manual).label("oldest_other")).where(*filters))).mappings().one()
+    counts = {group: int(summary[group]) for group in ("manual", "other")}
+    oldest = (summary[f"oldest_{type_group}"] if type_group else
+              min((date for date in (summary["oldest_manual"], summary["oldest_other"]) if date is not None), default=None))
     if type_group:
         filters.append(manual if type_group == "manual" else ~manual)
-    total = int(summary[type_group] if type_group else sum(summary.values()))
+    total = counts[type_group] if type_group else sum(counts.values())
     rows = (await db.scalars(select(PermissionRequestModel).where(*filters)
         .order_by(PermissionRequestModel.created_at.desc(), PermissionRequestModel.id)
         .limit(limit).offset(offset))).all()
@@ -153,4 +152,5 @@ async def pending_permission_page(db, zone_ids, *, limit, offset, search=None, s
         (hardware if subject.kind == "hardware" else people).append(document)
     return {"items": [row.data for row in rows], "checkpoints": await _checkpoints(db, zone_ids),
         "people": people, "hardwareAssets": hardware,
-        "summary": {key: int(value) for key, value in summary.items()}, "total": total, "limit": limit, "offset": offset}
+        "summary": counts, "oldestPendingAt": oldest.isoformat() if oldest else None,
+        "total": total, "limit": limit, "offset": offset}

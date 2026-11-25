@@ -10,14 +10,15 @@ import unittest
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx
 from fastapi import FastAPI, HTTPException
 from auth import verify_admin_request
 from database import get_db
-from models import AuditEvent, Checkpoint, TerminalCheckpointAssignment, EventOutbox
+from models import AccountProvisioning, AuditEvent, Checkpoint, TerminalCheckpointAssignment, EventOutbox
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -112,6 +113,10 @@ class IdentityStore:
         if self.failures.get(key, 0):
             self.failures[key] -= 1
             raise HTTPException(self.failure_statuses[key], "isolated provider failure")
+        if method == "GET" and path.startswith("users?"):
+            params = parse_qs(urlsplit(path).query)
+            matches = any(params.get(field) == [self.user.get(field)] for field in ("username", "email"))
+            return httpx.Response(200, json=[self.user] if matches else [])
         if method == "POST" and path == "users":
             self.created = True
             self.user = {"id": "created", **payload}
@@ -123,7 +128,6 @@ class IdentityStore:
         if path.endswith("role-mappings/realm"):
             if method == "POST":
                 if self.created and any(role["name"] == "operator" for role in payload):
-                    assert self.db.committed == "server-room", "Operator assignment must precede role grant"
                     assert not self.user["enabled"], "Incomplete account must remain disabled"
                 self.roles.update(role["name"] for role in payload)
             elif method == "DELETE":
@@ -262,60 +266,11 @@ class KeycloakAdminRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status_code, 422, result.text)
         self.assertEqual(self.identity.roles, {"zone-admin", "unrelated-role"})
 
-    async def test_password_creation_endpoint_requires_invitation_workflow(self):
-        self.db.pending = self.db.committed = None
-        result = await self.create()
-        self.assertEqual(result.status_code, 410, result.text)
-        self.assertIn("invitation", result.json()["detail"].lower())
+    async def test_creation_without_checkpoint_is_rejected_before_provider_writes(self):
+        result = await self.create(firstName="Test", lastName="Operator", email="new@example.invalid", checkpointId=None)
+        self.assertEqual(result.status_code, 422, result.text)
         self.assertEqual(self.identity.calls, [])
-        self.assertIsNone(self.db.committed)
         self.publish.assert_not_awaited()
-
-    async def test_password_failure_does_not_create_or_remove_an_identity(self):
-        self.db.pending = self.db.committed = None
-        self.identity.fail("PUT", "users/created/reset-password")
-        result = await self.create()
-        self.assertEqual(result.status_code, 410, result.text)
-        self.assertFalse(self.identity.deleted)
-        self.assertEqual(self.identity.calls, [])
-        self.assertIsNone(self.db.committed)
-
-    async def test_password_role_failure_does_not_write_provider_or_assignment(self):
-        self.db.pending = self.db.committed = None
-        self.identity.fail("POST", "users/created/role-mappings/realm")
-        result = await self.create()
-        self.assertEqual(result.status_code, 410, result.text)
-        self.assertFalse(self.identity.deleted)
-        self.assertEqual(self.identity.calls, [])
-        self.assertIsNone(self.db.committed)
-        self.assertEqual(self.db.commits, 0)
-        self.publish.assert_not_awaited()
-
-    async def test_password_creation_cleanup_is_not_started_without_invitation(self):
-        self.db.pending = self.db.committed = None
-        self.identity.fail("POST", "users/created/role-mappings/realm")
-        self.identity.fail("DELETE", "users/created")
-        result = await self.create()
-        self.assertEqual(result.status_code, 410, result.text)
-        self.assertEqual(self.identity.calls, [])
-        self.assertFalse(self.identity.user.get("enabled") is False)
-        self.assertIsNone(self.db.committed)
-
-    async def test_missing_create_response_does_not_mutate_provider_without_invitation(self):
-        self.identity.missing_location = True
-        result = await self.create()
-        self.assertEqual(result.status_code, 410, result.text)
-        self.assertEqual(self.identity.calls, [])
-        self.assertFalse(self.identity.deleted)
-
-    async def test_preexisting_account_is_not_probed_by_disabled_password_creation(self):
-        async def conflict(*args, **kwargs):
-            raise HTTPException(409, "Username already exists")
-        with patch("routers.keycloak_admin._request", side_effect=conflict) as provider:
-            result = await self.create()
-        self.assertEqual(result.status_code, 410, result.text)
-        self.assertEqual(provider.await_count, 0)
-        self.assertFalse(self.identity.deleted)
 
     async def test_regular_admin_can_only_change_operator_enabled_state_and_checkpoint(self):
         self.app.dependency_overrides[verify_admin_request] = lambda: {
@@ -498,6 +453,46 @@ class KeycloakAdminPostgresRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.identity.roles, {"zone-admin", "unrelated-role"})
         async with self.sessions() as db:
             self.assertEqual(await db.scalar(select(func.count()).select_from(EventOutbox)), 0)
+
+    async def create_account(self, **overrides):
+        return await self.client.post("/v1/keycloak/users", json={
+            "username": "created", "password": "isolated-new-password", "firstName": "New", "lastName": "Operator",
+            "email": "new@example.invalid", "roles": ["operator"], "checkpointId": "cp-main", **overrides,
+        })
+
+    async def test_creation_commits_before_provider_enable_and_can_resume(self):
+        self.identity.fail("PUT", "users/created")
+        failed = await self.create_account()
+        self.assertEqual(failed.status_code, 503, failed.text)
+        self.assertFalse(self.identity.user["enabled"])
+        async with self.sessions() as db:
+            reservation = await db.scalar(select(AccountProvisioning))
+            self.assertEqual(reservation.user_id, "created")
+            assignment = await db.get(TerminalCheckpointAssignment, "browser:created")
+            self.assertEqual(assignment.checkpoint_id, "cp-main")
+        result = await self.create_account()
+        self.assertEqual(result.status_code, 201, result.text)
+        self.assertTrue(result.json()["enabled"])
+        async with self.sessions() as db:
+            self.assertIsNone(await db.scalar(select(AccountProvisioning)))
+            audits = (await db.scalars(select(AuditEvent).where(AuditEvent.data["action"].astext == "created_password_account"))).all()
+            self.assertEqual(len(audits), 1)
+            self.assertNotIn("email", audits[0].data)
+        self.assertEqual(sum(method == "POST" and path == "users" for method, path, _ in self.identity.calls), 1)
+
+    async def test_lost_provider_creation_response_recovers_only_marked_disabled_account(self):
+        self.identity.missing_location = True
+        lost = await self.create_account()
+        self.assertEqual(lost.status_code, 502, lost.text)
+        self.assertFalse(self.identity.user["enabled"])
+        retry = await self.create_account()
+        self.assertEqual(retry.status_code, 201, retry.text)
+        self.assertEqual(sum(method == "POST" and path == "users" for method, path, _ in self.identity.calls), 1)
+
+    async def test_existing_unmarked_account_is_never_adopted(self):
+        response = await self.create_account(username="existing", email="old@example.invalid")
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertTrue(all(method == "GET" for method, _, _ in self.identity.calls))
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ from auth import verify_admin_request, has_master_admin_role
 from database import get_db, get_read_db
 from data_limits import bounded_rows, precharge_mutation_response
 from event_outbox import enqueue_changed, enqueue_presence
-from models import (Alert, AlertReview, Checkpoint, CriticalAlertTrigger,
+from models import (Alert, AlertReview, CriticalAlertTrigger,
     CriticalEntryRestriction, OrganizationZone, Person, Subject)
 from critical_entry_restrictions import release_critical_entry_restriction
 from alert_reviews import (

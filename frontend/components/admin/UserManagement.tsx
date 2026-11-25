@@ -163,7 +163,9 @@ export function UserManagement({ isMasterAdmin, stepUpExpiresAt, stepUpDurationM
       // component's locally updated catalog briefly, then revalidate it.
       const reloadReferences = Date.now() - referenceDataLoadedAt.current >= 30_000;
       const [result, checkpointList, zoneList] = await Promise.all([
-        listManagedUsers(query, controller.signal),
+        listManagedUsers(query, controller.signal, items => {
+          if (!controller.signal.aborted) setUsers(items);
+        }),
         reloadReferences ? listCheckpoints() : Promise.resolve(checkpoints),
         reloadReferences ? listZones() : Promise.resolve(zones),
       ]);

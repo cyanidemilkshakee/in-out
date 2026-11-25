@@ -223,7 +223,7 @@ services:
     build:
       context: ./keycloak
       args:
-        KEYCLOAK_VERSION: ${KEYCLOAK_VERSION:-26.8.2}
+        KEYCLOAK_BASE_IMAGE: ${KEYCLOAK_BASE_IMAGE:-quay.io/keycloak/keycloak:26.8.2-3@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3}
     # Database/health augmentation is cached in the image, rather than repeated
     # while the rest of the application is waiting for the identity provider.
     command: start --optimized --http-enabled=true --import-realm
@@ -350,6 +350,7 @@ services:
       - KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME=${KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME:-setup-admin}
       - KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD=${KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD:-}
       - DEMO_CREDENTIALS_PATH=/output/full-demo-accounts.csv
+      - DEMO_EXPORT_CREDENTIALS=${DEMO_EXPORT_CREDENTIALS:-false}
     volumes:
       - ./.local-test-accounts:/output
     command: ["python", "seed_full_demo.py", "--reset", "--provision-keycloak"]
@@ -386,6 +387,7 @@ services:
       - KEYCLOAK_JWKS_BASE=http://keycloak:1022/realms/inout
       - KEYCLOAK_ADMIN_BASE=http://keycloak:1022
       - KEYCLOAK_INVITE_CLIENT_ID=${KEYCLOAK_INVITE_CLIENT_ID:-inout-invitations}
+      - KEYCLOAK_ADMIN_SERVICE_CLIENT_SECRET=${KEYCLOAK_ADMIN_SERVICE_CLIENT_SECRET:-}
       - KEYCLOAK_INVITE_CLIENT_SECRET=${KEYCLOAK_INVITE_CLIENT_SECRET:-}
       - KEYCLOAK_AUDIENCE=${KEYCLOAK_AUDIENCE:-inout-frontend}
       - KEYCLOAK_JWKS_CACHE_TTL=${KEYCLOAK_JWKS_CACHE_TTL:-300}
@@ -414,6 +416,7 @@ services:
       - BEHAVIOR_FAILURES_PER_MINUTE=${BEHAVIOR_FAILURES_PER_MINUTE:-20}
       - BEHAVIOR_UNKNOWN_BARCODES_PER_MINUTE=${BEHAVIOR_UNKNOWN_BARCODES_PER_MINUTE:-30}
       - REQUEST_ADMISSION_CONCURRENCY=${REQUEST_ADMISSION_CONCURRENCY:-64}
+      - EXPORT_ADMISSION_CONCURRENCY=${EXPORT_ADMISSION_CONCURRENCY:-2}
       - REQUEST_BODY_DEADLINE_SECONDS=${REQUEST_BODY_DEADLINE_SECONDS:-30}
       - PRESENCE_STREAMS_PER_PRINCIPAL=${PRESENCE_STREAMS_PER_PRINCIPAL:-3}
       - PRESENCE_STREAMS_GLOBAL=${PRESENCE_STREAMS_GLOBAL:-128}

@@ -10,8 +10,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Query, HTTPException
-from sqlalchemy import String, select, func, exc, delete, and_, or_, false
-from sqlalchemy.dialects.postgresql import array
+from sqlalchemy import select, func, exc, delete, or_
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,7 +44,8 @@ from registry_validation import (
     validated_checkpoint_ids,
     validated_metadata as _validated_metadata,
 )
-from zone_access import (admin_zone_ids, alert_zone_condition, checkpoint_zone_condition, require_checkpoint_scope,
+from zone_access import (admin_zone_ids, alert_zone_condition, audit_event_document, audit_zone_condition,
+    checkpoint_zone_condition, permission_request_zone_condition, require_checkpoint_scope,
     require_subject_scope, subject_zone_condition, validate_zone_subset)
 
 logger = logging.getLogger(__name__)
@@ -761,6 +761,7 @@ async def registry_bundle(
     sortKey: str = Query("name", pattern="^(name|createdAt|barcode|status|inside|owner|category|company|host|validTo|latestScan|averageHours)$"),
     sortDirection: str = Query("asc", pattern="^(asc|desc)$"),
     includeOverview: bool = Query(True),
+    overviewOnly: bool = Query(False),
     includeRelated: bool = Query(True),
     actor: dict = Depends(verify_admin_request),
 ) -> dict[str, Any]:
@@ -768,6 +769,11 @@ async def registry_bundle(
     zone_ids = await admin_zone_ids(db, actor)
     from event_outbox import read_event_revision
     event_revision = await read_event_revision(db)
+    if overviewOnly is True:
+        if not isinstance(kind, str) or subjectId:
+            raise HTTPException(422, "Choose a registry type for the overview")
+        from registry_reads import registry_overview
+        return {"kind": kind, **await registry_overview(db, kind, days, zone_ids), "eventRevision": event_revision}
     if isinstance(subjectId, str) and subjectId:
         await require_subject_scope(db, actor, subjectId)
         from registry_reads import subject_profile
@@ -850,38 +856,29 @@ async def registry_bundle(
             "sync_state": movement.sync_state,
             "createdAt": (movement.data or {}).get("createdAt") or occurred_at,
         })
-    unscoped_audit = and_(
-        AuditEvent.data["zoneId"].astext.is_(None),
-        AuditEvent.data["subjectId"].astext.is_(None),
-        AuditEvent.data["checkpointId"].astext.is_(None),
-    )
+    master_admin = has_master_admin_role(actor)
     audit_rows = (await db.execute(
-        select(AuditEvent).where(or_(
-            unscoped_audit,
-            AuditEvent.data["zoneId"].astext.in_(zone_ids),
-            AuditEvent.data["subjectId"].astext.in_(visible_subject_ids) if visible_subject_ids else false(),
-            AuditEvent.data["checkpointId"].astext.in_(select(Checkpoint.id).where(Checkpoint.zone_id.in_(zone_ids))),
+        select(AuditEvent).where(audit_zone_condition(
+            AuditEvent.data, zone_ids, visible_subject_ids, master_admin=master_admin,
         )).order_by(AuditEvent.created_at.desc(), AuditEvent.id).limit(500)
     )).scalars().all()
     request_rows = (await db.execute(
         select(PermissionRequestModel).where(PermissionRequestModel.id.in_(
             [str((event.data or {}).get("relatedId") or "") for event in audit_rows]
-        ))
+        ), permission_request_zone_condition(zone_ids, visible_subject_ids))
     )).scalars().all()
     request_by_id = {request.id: request.data or {} for request in request_rows}
     subject_by_id = {subject.id: subject for subject in subjects}
     audit_events = []
     for event in audit_rows:
-        data = event.data or {}
+        data = audit_event_document(event, master_admin=master_admin)
         request = request_by_id.get(str(data.get("relatedId") or ""), {})
         subject = subject_by_id.get(str(data.get("subjectId") or ""))
         subject_metadata = (subject.person.data if subject and subject.person else subject.hardware.data if subject and subject.hardware else {}) or {}
         audit_events.append({
             **data,
-            "id": event.id,
             "subjectName": data.get("subjectName") or request.get("subjectName") or subject_metadata.get("name") or (subject.barcode if subject else "Unregistered barcode"),
             "barcode": data.get("barcode") or request.get("barcode") or (subject.barcode if subject else ""),
-            "createdAt": data.get("createdAt") or (event.created_at.isoformat() if event.created_at else None),
         })
     return {
         "eventRevision": event_revision,
@@ -893,11 +890,7 @@ async def registry_bundle(
         "auditEvents": audit_events,
         "permissionRequests": [row[0].data for row in await bounded_rows(db,
             select(PermissionRequestModel)
-            .where(or_(
-                PermissionRequestModel.data["requestedZones"].has_any(array(list(zone_ids), type_=String)),
-                PermissionRequestModel.data["checkpointId"].astext.in_(select(Checkpoint.id).where(Checkpoint.zone_id.in_(zone_ids))),
-                PermissionRequestModel.subject_id.in_(visible_subject_ids) if visible_subject_ids else false(),
-            ))
+            .where(permission_request_zone_condition(zone_ids, visible_subject_ids))
             .order_by(PermissionRequestModel.created_at.desc())
         )],
         "checkpoints": [{**(checkpoint.data or {}), "id": checkpoint.id,

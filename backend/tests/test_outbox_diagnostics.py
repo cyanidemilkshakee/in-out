@@ -1,4 +1,5 @@
 """Delivery retry diagnostics contain useful categories without event secrets."""
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -14,7 +15,8 @@ class OutboxDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_delivery_logs_category_and_attempt_without_sensitive_values(self):
         payload_secret = "event-payload-secret"
         provider_secret = "provider-exception-secret"
-        item = SimpleNamespace(id=17, kind="presence", payload={"token": payload_secret}, attempts=2)
+        item = SimpleNamespace(id=17, kind="presence", payload={"token": payload_secret}, attempts=2,
+            created_at=datetime.now(timezone.utc))
         db = AsyncMock()
         db.__aenter__.return_value = db
         db.scalar.return_value = item
@@ -30,6 +32,7 @@ class OutboxDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                          (17, "presence", "RuntimeError", 3))
         self.assertIn("RuntimeError", record.getMessage())
         self.assertIn("attempt=3", record.getMessage())
+        self.assertGreaterEqual(record.event_age_ms, 0)
         self.assertIsNone(record.exc_info)
         self.assertNotIn(payload_secret, repr(record.__dict__))
         self.assertNotIn(provider_secret, repr(record.__dict__))

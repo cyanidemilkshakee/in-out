@@ -322,7 +322,7 @@ async def _prepare_manual_approval_subject(db, req, data):
     return subject
 
 
-async def apply_permission_decision(db, request_id, decision, actor, reason, *, valid_for_minutes=None, from_activity=False, expire_only=False):
+async def apply_permission_decision(db, request_id, decision, actor, reason, *, valid_for_minutes=None, from_activity=False):
     req = await db.scalar(select(PermissionRequestModel).where(PermissionRequestModel.id == request_id)
         .with_for_update().execution_options(populate_existing=True))
     if not req:
@@ -486,7 +486,7 @@ async def apply_permission_decision(db, request_id, decision, actor, reason, *, 
         "subjectId": req.subject_id or "", "subjectName": data.get("subjectName") or "Unregistered barcode",
         "barcode": data.get("barcode") or "", "actor": actor, "role": "Administrator" if actor != "system" else "System",
         "decision": "granted" if decision == "approved" else "denied", "reason": reason,
-        "relatedId": req.id, "createdAt": now.isoformat()}
+        "relatedId": req.id, "checkpointId": data.get("checkpointId"), "createdAt": now.isoformat()}
     db.add(AuditEvent(id=audit_id, created_at=now, data=audit))
     await db.flush()
     restrictions = await entry_restrictions_for_subjects(db, [item.id for item in changed_subjects])

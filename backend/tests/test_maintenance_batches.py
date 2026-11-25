@@ -1,5 +1,4 @@
 """Retention stays explicit, bounded and evidence-aware across short transactions."""
-import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import os

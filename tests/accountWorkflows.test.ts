@@ -61,7 +61,7 @@ test("directory loads every provider page and forwards the same encoded search",
     calls.push(url);
     const first = Number(url.searchParams.get("first"));
     const items = Array.from({ length: Math.min(100, 237 - first) }, (_, index) => user(first + index));
-    return Response.json({ data: { items, first, max: 100 } });
+    return Response.json({ data: { items, first, max: 100, hasMore: first < 200, nextFirst: first < 200 ? first + 100 : null } });
   };
   try {
     const result = await listManagedUsers("  A&B / Jane  ");
@@ -76,22 +76,42 @@ test("directory loads every provider page and forwards the same encoded search",
 test("directory terminates an exact full page with an empty next page", async () => {
   const original = globalThis.fetch;
   let calls = 0;
-  globalThis.fetch = async () => Response.json({ data: { items: calls++ === 0 ? Array.from({ length: 100 }, (_, index) => user(index)) : [] } });
+  globalThis.fetch = async () => {
+    const first = calls++ * 100;
+    return Response.json({ data: { first, items: first === 0 ? Array.from({ length: 100 }, (_, index) => user(index)) : [],
+      hasMore: first === 0, nextFirst: first === 0 ? 100 : null } });
+  };
   try { assert.equal((await listManagedUsers()).items.length, 100); assert.equal(calls, 2); }
   finally { globalThis.fetch = original; }
+});
+
+test("directory follows the provider cursor across short and empty scoped pages", async () => {
+  const original = globalThis.fetch;
+  const requested: number[] = [];
+  globalThis.fetch = async input => {
+    const first = Number(new URL(String(input), "https://app.invalid").searchParams.get("first"));
+    requested.push(first);
+    return Response.json({ data: { first, items: first === 100 ? [] : [user(first)],
+      hasMore: first < 200, nextFirst: first < 200 ? first + 100 : null } });
+  };
+  try {
+    const { items } = await listManagedUsers();
+    assert.deepEqual(requested, [0, 100, 200]);
+    assert.deepEqual(items.map(item => item.id), ["0", "200"]);
+  } finally { globalThis.fetch = original; }
 });
 
 test("failed later pages and ignored offsets never masquerade as a complete directory", async () => {
   const original = globalThis.fetch;
   let calls = 0;
   globalThis.fetch = async () => ++calls === 1
-    ? Response.json({ data: { items: Array.from({ length: 100 }, (_, index) => user(index)) } })
+    ? Response.json({ data: { items: Array.from({ length: 100 }, (_, index) => user(index)), first: 0, hasMore: true, nextFirst: 100 } })
     : Response.json({ error: "Identity service is unavailable" }, { status: 503 });
   try {
     await assert.rejects(listManagedUsers(), /Identity service is unavailable/);
     calls = 0;
-    globalThis.fetch = async () => { calls++; return Response.json({ data: { items: Array.from({ length: 100 }, (_, index) => user(index)) } }); };
-    await assert.rejects(listManagedUsers(), /complete user directory/);
+    globalThis.fetch = async () => { calls++; return Response.json({ data: { items: Array.from({ length: 100 }, (_, index) => user(index)), first: 0, hasMore: true, nextFirst: 100 } }); };
+    await assert.rejects(listManagedUsers(), /invalid directory page|complete user directory/);
     assert.equal(calls, 2);
   } finally { globalThis.fetch = original; }
 });

@@ -38,7 +38,7 @@ services:
     build:
       context: .
       args:
-        KEYCLOAK_VERSION: ${KEYCLOAK_TEST_VERSION:-26.8.2}
+        KEYCLOAK_BASE_IMAGE: ${KEYCLOAK_TEST_BASE_IMAGE:-quay.io/keycloak/keycloak:26.8.2-3@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3}
     mem_limit: 1g
     command: start --optimized --http-enabled=true --import-realm
     environment:

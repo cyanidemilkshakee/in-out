@@ -1,6 +1,6 @@
 """Authorization helpers for branch-scoped administrator operations."""
 from fastapi import HTTPException
-from sqlalchemy import String, and_, false, or_, select
+from sqlalchemy import String, and_, false, func, or_, select, true
 from sqlalchemy.dialects.postgresql import array
 
 from auth import has_admin_role, has_master_admin_role
@@ -121,6 +121,56 @@ def alert_zone_condition(data, zone_ids: tuple[str, ...] | list[str], visible_su
     if include_unbound:
         scopes.append(and_(zone_id.is_(None), checkpoint_id.is_(None), subject_id.is_(None)))
     return or_(*scopes)
+
+
+def audit_zone_condition(data, zone_ids, visible_subject_ids, *, master_admin=False):
+    if master_admin:
+        return true()
+    zone_list = data["zoneIds"]
+    has_zone_list = and_(zone_list.astext.is_not(None), zone_list != [])
+    # Permission decisions recorded before checkpoint metadata was added
+    # must still respect the location of their linked request.
+    related_request = select(PermissionRequestModel.id).where(
+        PermissionRequestModel.id == data["relatedId"].astext
+    ).correlate_except(PermissionRequestModel)
+    permission_event = func.coalesce(data["category"].astext, "") == "permission"
+    related_scope = related_request.where(permission_request_zone_condition(zone_ids, visible_subject_ids)).exists()
+    return and_(
+        or_(~permission_event, ~related_request.exists(), related_scope),
+        or_(~has_zone_list, zone_list.has_any(array(list(zone_ids), type_=String))),
+        or_(
+            alert_zone_condition(data, zone_ids, visible_subject_ids),
+            and_(or_(has_zone_list, and_(permission_event, related_scope)),
+                data["zoneId"].astext.is_(None), data["checkpointId"].astext.is_(None)),
+        ),
+    )
+
+
+def audit_event_document(event, *, master_admin):
+    data = dict(event.data or {})
+    if not master_admin and data.get("category") == "account_management":
+        for field in ("email", "username", "temporaryPassword", "zoneIds"):
+            data.pop(field, None)
+    return {**data, "id": event.id,
+        "createdAt": data.get("createdAt") or (event.created_at.isoformat() if event.created_at else None)}
+
+
+def permission_request_zone_condition(zone_ids, visible_subject_ids):
+    data = PermissionRequestModel.data
+    checkpoint = data["checkpointId"].astext
+    requested_zones = data["requestedZones"]
+    has_requested_zones = and_(requested_zones.astext.is_not(None), requested_zones != [])
+    is_cross_zone = func.coalesce(data["origin"].astext, "") == "cross_zone_request"
+    return or_(
+        and_(is_cross_zone, data["targetZoneId"].astext.in_(zone_ids)),
+        and_(~is_cross_zone, or_(
+            checkpoint.in_(select(Checkpoint.id).where(Checkpoint.zone_id.in_(zone_ids))),
+            and_(checkpoint.is_(None), or_(
+                requested_zones.has_any(array(list(zone_ids), type_=String)),
+                and_(~has_requested_zones, PermissionRequestModel.subject_id.in_(visible_subject_ids)),
+            )),
+        )),
+    )
 
 
 async def require_subject_scope(db, actor: dict, subject_id: str) -> Subject:

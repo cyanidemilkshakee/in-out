@@ -334,12 +334,9 @@ class KeycloakCompatibilityTests(unittest.TestCase):
                     self.assertEqual(self.client.request(method, PUBLIC + "/admin/realms/inout/users", headers=headers).status_code, 404)
                     self.assertEqual(self.client.request(method, ISSUER + "/scim/v2/Users", headers=headers).status_code, 404)
                 internal = self.client.get("http://keycloak:1022/admin/realms/inout/users", headers=headers)
-                expected_status = 200 if role == "zone-admin" else 403
-                self.assertEqual(internal.status_code, expected_status,
+                self.assertEqual(internal.status_code, 403,
                     f"Unexpected internal Admin REST response: {internal.text[:256]}; "
                     f"realm-management roles={access.get('resource_access', {}).get('realm-management', {}).get('roles', [])}")
-                if role == "zone-admin":
-                    self.assertIn("manage-users", access["resource_access"]["realm-management"]["roles"])
                 refresh = self.client.post(ISSUER + "/protocol/openid-connect/token", data={
                     "grant_type": "refresh_token", "client_id": "inout-frontend", "client_secret": CLIENT_SECRET,
                     "refresh_token": tokens["refresh_token"],
@@ -380,10 +377,7 @@ class KeycloakCompatibilityTests(unittest.TestCase):
         account_roles = access.get("resource_access", {}).get("account", {}).get("roles", [])
         self.assertTrue({"manage-account", "view-profile"}.issubset(account_roles))
         management_roles = access.get("resource_access", {}).get("realm-management", {}).get("roles", [])
-        if role == "zone-admin":
-            self.assertTrue({"manage-users", "query-users", "view-users", "view-realm"}.issubset(management_roles))
-        else:
-            self.assertEqual(management_roles, [])
+        self.assertEqual(management_roles, [])
 
     def test_postman_preserves_scoped_api_roles_and_audience(self):
         for role in ("operator", "zone-admin"):

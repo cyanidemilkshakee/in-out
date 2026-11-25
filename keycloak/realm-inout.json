@@ -187,8 +187,7 @@
         "composite": true,
         "composites": {
           "client": {
-            "account": ["manage-account", "view-profile"],
-            "realm-management": ["manage-users", "query-users", "view-users", "view-realm"]
+            "account": ["manage-account", "view-profile"]
           }
         }
       },

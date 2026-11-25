@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, ForeignKey, DateTime, Integer, BigInteger, Boolean, CheckConstraint, Index, UniqueConstraint, func, text
+from sqlalchemy import Column, String, ForeignKey, DateTime, Float, Integer, BigInteger, Boolean, CheckConstraint, Index, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import relationship, synonym
 import uuid
@@ -303,6 +303,26 @@ class AdminAccount(Base):
     offline_until = Column(DateTime(timezone=True), nullable=True)
     settings = Column(JSONB, nullable=False, default=dict)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class AccountProvisioning(Base):
+    __tablename__ = "account_provisioning"
+
+    id = Column(String(36), primary_key=True)
+    username = Column(String(64), nullable=False, unique=True)
+    email = Column(String(254), nullable=False, unique=True)
+    actor_id = Column(String, nullable=False)
+    profile_digest = Column(String(64), nullable=False)
+    user_id = Column(String, nullable=True)
+
+
+class TokenRevocation(Base):
+    __tablename__ = "token_revocations"
+
+    key = Column(String(80), primary_key=True)
+    issued_before = Column(Float, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    __table_args__ = (Index("idx_token_revocations_expiry", "expires_at"),)
 
 
 class UserManagementWindowLock(Base):

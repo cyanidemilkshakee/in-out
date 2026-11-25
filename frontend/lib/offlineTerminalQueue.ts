@@ -208,6 +208,14 @@ export async function listQueuedTerminalScans(): Promise<QueuedTerminalScan[]> {
   }
 }
 
+function storedScanInput(input: QueuedScanInput, operatorSubject: string): QueuedScanInput {
+  return {
+    barcode: input.barcode, checkpointId: input.checkpointId, direction: input.direction,
+    selectedHardwareIds: [...input.selectedHardwareIds], online: input.online, scanType: input.scanType,
+    capturedOfflineAt: input.capturedOfflineAt, expectedOperatorSubject: operatorSubject,
+  };
+}
+
 export async function enqueueTerminalScan(
   input: RecordScanInput,
   operatorSubject: string,
@@ -225,11 +233,7 @@ export async function enqueueTerminalScan(
     operatorSubject,
     status: replayCapturedAt ? "pending" : "held",
     ...(!replayCapturedAt ? { heldReason: "This scan has no verified server capture time. Export it for administrator reconciliation; retry cannot restore its receipt history.", heldAt: capturedOfflineAt } : {}),
-    input: {
-      ...input,
-      expectedOperatorSubject: operatorSubject,
-      selectedHardwareIds: [...input.selectedHardwareIds],
-    },
+    input: storedScanInput(input, operatorSubject),
     capturedOfflineAt,
     replayCapturedAt,
     attempts: 0,
@@ -241,7 +245,7 @@ export async function enqueueTerminalScan(
     const store = transaction.objectStore(SCAN_STORE);
     const existing = await requestResult(store.get(idempotencyKey)) as QueuedTerminalScan | undefined;
     if (existing) {
-      if (existing.operatorSubject !== operatorSubject || JSON.stringify(existing.input) !== JSON.stringify(item.input)) {
+      if (existing.operatorSubject !== operatorSubject || JSON.stringify(storedScanInput(existing.input, operatorSubject)) !== JSON.stringify(item.input)) {
         throw new Error("This queued scan key already belongs to another operator or scan.");
       }
       await transactionComplete(transaction);

@@ -26,6 +26,7 @@ from redis_client import subscribe_presence
 from auth import has_admin_role, verify_admin_request, verify_admin_or_operator_request
 from terminal_assignments import browser_identity
 from presence_leases import acquire_stream_lease, renew_stream_lease, release_stream_lease
+from token_revocation import assert_token_active
 from event_outbox import read_event_revision, replay_events
 from zone_access import admin_zone_ids, subject_zone_condition
 
@@ -294,7 +295,7 @@ async def stream_presence(request: Request, claims: dict = Depends(verify_admin_
     lease = await acquire_stream_lease(claims)
     return LeasedStreamingResponse(
         (_sse_event_generator(request, float(claims["exp"]), claims) if since is None
-         else _versioned_sse(request, float(claims["exp"]), claims, since)), lease=lease,
+         else _versioned_sse(request, float(claims["exp"]), claims, since)), lease=lease, claims=claims,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
@@ -304,9 +305,10 @@ async def stream_presence(request: Request, claims: dict = Depends(verify_admin_
 
 
 class LeasedStreamingResponse(StreamingResponse):
-    def __init__(self, *args, lease, **kwargs):
+    def __init__(self, *args, lease, claims, **kwargs):
         super().__init__(*args, **kwargs)
         self.lease = lease
+        self.claims = claims
 
     async def __call__(self, scope, receive, send):
         async def maintain_lease(group):
@@ -325,6 +327,7 @@ class LeasedStreamingResponse(StreamingResponse):
                     remaining = self.lease.expires_at - time.time()
                     if remaining <= 2:
                         return
+                    await assert_token_active(self.claims)
                     if not await renew_stream_lease(self.lease):
                         remaining = self.lease.expires_at - time.time()
                         if remaining <= 2:
@@ -332,6 +335,8 @@ class LeasedStreamingResponse(StreamingResponse):
                         logger.warning("Presence stream lease was lost before token expiry")
                         group.cancel_scope.cancel()
                         return
+            except HTTPException:
+                group.cancel_scope.cancel()
             except Exception:
                 logger.exception("Presence stream lease renewal failed")
                 group.cancel_scope.cancel()

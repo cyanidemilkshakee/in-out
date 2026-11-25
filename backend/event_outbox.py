@@ -7,8 +7,9 @@ import json
 import logging
 import uuid
 
-from sqlalchemy import select, text, update
+from sqlalchemy import and_, func, literal_column, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from database import AsyncSessionLocal
 from models import EventOutbox, EventStreamState
@@ -150,20 +151,30 @@ async def _deliver(kind: str, payload: dict):
             # the authenticated, committed database decision remains final.
 
 
-def _next_delivery(lane: str | None, now: datetime):
-    """Only a lane's oldest unacknowledged record can be leased.
+def _workflow_key(event):
+    # Keep the JSON key and fallback literals in the SQL so prepared plans
+    # can use the expression index for predecessor lookups.
+    return func.coalesce(event.payload.op("->>")(literal_column("'workflowId'")), literal_column("''"))
 
-    Choose the head before testing availability or leases. A head in backoff,
-    or owned by another worker, must not let a later revision/signal overtake
-    it. Independent lanes can still progress through the same durable table.
-    """
-    if lane is not None and lane not in _DELIVERY_LANES:
+
+def _next_delivery(lane: str | None, now: datetime):
+    """Keep presence order global and workflow order local to a workflow ID."""
+    scopes = []
+    if lane in (None, "presence"):
+        head = select(EventOutbox.id).where(EventOutbox.delivered_at.is_(None),
+            EventOutbox.kind == "presence").order_by(EventOutbox.id).limit(1).correlate(None).scalar_subquery()
+        scopes.append(EventOutbox.id == head)
+    if lane in (None, "workflow"):
+        older = aliased(EventOutbox)
+        kinds = _DELIVERY_LANES["workflow"]
+        pending_predecessor = select(older.id).where(older.kind.in_(kinds), older.delivered_at.is_(None),
+            older.id < EventOutbox.id,
+            _workflow_key(older) == _workflow_key(EventOutbox),
+        ).correlate(EventOutbox).exists()
+        scopes.append(and_(EventOutbox.kind.in_(kinds), ~pending_predecessor))
+    if not scopes:
         raise ValueError("Invalid durable event delivery lane")
-    lanes = _DELIVERY_LANES.values() if lane is None else (_DELIVERY_LANES[lane],)
-    heads = [select(EventOutbox.id).where(EventOutbox.delivered_at.is_(None),
-        EventOutbox.kind.in_(kinds)).order_by(EventOutbox.id).limit(1)
-        .correlate(None).scalar_subquery() for kinds in lanes]
-    return select(EventOutbox).where(EventOutbox.id.in_(heads),
+    return select(EventOutbox).where(or_(*scopes),
         EventOutbox.delivered_at.is_(None), EventOutbox.available_at <= now,
         (EventOutbox.lease_until.is_(None) | (EventOutbox.lease_until <= now)),
     ).order_by(EventOutbox.id).limit(1).with_for_update(skip_locked=True)
@@ -181,6 +192,7 @@ async def dispatch_one(*, deliver=None, sessions=None, lane: str | None = None) 
         item.lease_owner, item.lease_until = owner, now + timedelta(seconds=30)
         item.attempts += 1
         identifier, kind, payload, attempts = item.id, item.kind, dict(item.payload), item.attempts
+        event_age_ms = int((now - item.created_at).total_seconds() * 1000)
         await db.commit()
     try:
         await asyncio.wait_for(deliver(kind, payload), timeout=15)
@@ -191,8 +203,8 @@ async def dispatch_one(*, deliver=None, sessions=None, lane: str | None = None) 
         # or event documents. A category and attempt still make retries useful
         # to diagnose without disclosing any of those values.
         error_type = type(error).__name__
-        logger.warning("Durable event delivery deferred: error=%s attempt=%s", error_type, attempts,
-            extra={"event_id": identifier, "event_kind": kind, "error_type": error_type, "attempt": attempts})
+        logger.warning("Durable event delivery deferred: error=%s attempt=%s age_ms=%s", error_type, attempts, event_age_ms,
+            extra={"event_id": identifier, "event_kind": kind, "error_type": error_type, "attempt": attempts, "event_age_ms": event_age_ms})
         values = {"available_at": datetime.now(timezone.utc) + timedelta(seconds=min(60, 2 ** min(attempts, 6))),
             "lease_owner": None, "lease_until": None}
     else:
@@ -234,10 +246,10 @@ async def _run_cleanup(stop: asyncio.Event, *, sessions=None):
 
 
 async def run_dispatcher(stop: asyncio.Event, *, deliver=None, sessions=None):
-    # Exactly one delivery per lane in this process. Database head selection
-    # also preserves ordering across multiple worker processes and restarts.
+    # Presence has one global publisher. Two workflow slots can handle
+    # independent IDs while row leases preserve ordering across workers.
     tasks = [asyncio.create_task(_run_delivery_lane(stop, lane, deliver=deliver, sessions=sessions),
-        name=f"durable-{lane}-delivery") for lane in _DELIVERY_LANES]
+        name=f"durable-{lane}-delivery-{index}") for index, lane in enumerate(("presence", "workflow", "workflow"))]
     tasks.append(asyncio.create_task(_run_cleanup(stop, sessions=sessions), name="durable-event-cleanup"))
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -260,4 +272,7 @@ async def prune_delivered(*, sessions=None):
         await db.execute(text("""DELETE FROM event_outbox WHERE id IN (
             SELECT id FROM event_outbox WHERE delivered_at IS NOT NULL AND created_at < :cutoff
             ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED)"""), {"cutoff": cutoff})
+        await db.execute(text("""DELETE FROM token_revocations WHERE key IN (
+            SELECT key FROM token_revocations WHERE expires_at <= now()
+            ORDER BY expires_at, key LIMIT 500 FOR UPDATE SKIP LOCKED)"""))
         await db.commit()

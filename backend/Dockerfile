@@ -2,7 +2,7 @@
 
 # Resolve and install dependencies outside the runtime image.  The lockfile is
 # copied before the application source so dependency layers stay cacheable.
-FROM python:3.13-slim AS builder
+FROM python:3.13-slim-trixie AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -28,7 +28,7 @@ RUN python -m compileall -q -d /app /build
 
 # Runtime image: contains the interpreter, production virtualenv, and source,
 # but no uv, compiler, headers, or dependency resolver cache.
-FROM python:3.13-slim AS runtime
+FROM python:3.13-slim-trixie AS runtime
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -40,6 +40,7 @@ WORKDIR /app
 # whose private dependencies are independent of the audited application lock.
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1' \
     && rm -rf /var/lib/apt/lists/* \
     && python -m pip uninstall --yes pip \
     && rm -rf /usr/local/lib/python3.13/ensurepip

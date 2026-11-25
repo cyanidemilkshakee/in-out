@@ -44,25 +44,28 @@ async function invitationRequest<T>(body: unknown): Promise<T> {
 }
 
 export async function listManagedUserPage(search = "", first = 0, signal?: AbortSignal): Promise<ManagedUserPage> {
+  return requestManagedUserPage(search, first, MANAGED_USER_PAGE_SIZE, signal);
+}
+
+async function requestManagedUserPage(search: string, first: number, size: number, signal?: AbortSignal) {
   const page = await request<ManagedUserPage>("GET", undefined,
-    `search=${encodeURIComponent(search.trim())}&first=${first}&max=${MANAGED_USER_PAGE_SIZE}`, signal);
-  if (!Array.isArray(page.items) || typeof page.hasMore !== "boolean" || (page.hasMore && (!Number.isSafeInteger(page.nextFirst) || page.nextFirst! <= first))) {
+    `search=${encodeURIComponent(search.trim())}&first=${first}&max=${size}`, signal);
+  if (page.first !== first || !Array.isArray(page.items) || typeof page.hasMore !== "boolean" || (page.hasMore && (!Number.isSafeInteger(page.nextFirst) || page.nextFirst! <= first))) {
     throw new Error("Identity service returned an invalid directory page.");
   }
   return page;
 }
 
-export async function listManagedUsers(search = "", signal?: AbortSignal): Promise<{ items: ManagedUser[] }> {
+export async function listManagedUsers(search = "", signal?: AbortSignal,
+  onPage?: (items: ManagedUser[]) => void): Promise<{ items: ManagedUser[] }> {
   const items = new Map<string, ManagedUser>();
-  const pageSize = 100;
-  for (let first = 0; ; first += pageSize) {
-    const page = await request<{ items: ManagedUser[] }>("GET", undefined,
-      `search=${encodeURIComponent(search.trim())}&first=${first}&max=${pageSize}`, signal);
-    if (!Array.isArray(page.items)) throw new Error("Identity service returned an invalid user directory.");
-    const previousSize = items.size;
+  let first = 0;
+  for (;;) {
+    const page = await requestManagedUserPage(search, first, 100, signal);
     for (const user of page.items) items.set(user.id, user);
-    if (page.items.length < pageSize) return { items: [...items.values()] };
-    if (items.size === previousSize) throw new Error("Unable to load the complete user directory. Please search again.");
+    if (!page.hasMore || page.nextFirst === null) return { items: [...items.values()] };
+    if (page.items.length) onPage?.([...items.values()]);
+    first = page.nextFirst;
   }
 }
 

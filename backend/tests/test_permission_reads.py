@@ -37,12 +37,15 @@ class PermissionReadQueryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pending_summary_is_independent_of_selected_queue_and_rows_remain_bounded(self):
         summary = MagicMock()
-        summary.mappings.return_value.one.return_value = {"manual": 4, "other": 2}
+        oldest = datetime.now(timezone.utc)
+        summary.mappings.return_value.one.return_value = {"manual": 4, "other": 2,
+            "oldest_manual": oldest, "oldest_other": None}
         rows = MagicMock()
         rows.all.return_value = []
         db = SimpleNamespace(execute=AsyncMock(return_value=summary), scalars=AsyncMock(return_value=rows))
         result = await pending_permission_page(db, ["a"], limit=2, offset=2, type_group="manual", request_id="request-1")
         self.assertEqual((result["summary"], result["total"]), ({"manual": 4, "other": 2}, 4))
+        self.assertEqual(result["oldestPendingAt"], oldest.isoformat())
         query = db.scalars.await_args_list[0].args[0]
         compiled = query.compile(dialect=postgresql.dialect())
         self.assertEqual((query._limit_clause.value, query._offset_clause.value), (2, 2))
@@ -92,8 +95,10 @@ class PermissionReadDatabaseTests(unittest.IsolatedAsyncioTestCase):
         first = await self.client.get("/v1/permissions", params={"view": "pending", "typeGroup": "other", "limit": 1})
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual((first.json()["total"], first.json()["summary"], len(first.json()["items"])), (3, {"manual": 1, "other": 3}, 1))
+        self.assertEqual(first.json()["oldestPendingAt"], now.isoformat())
         self.assertEqual([person["id"] for person in first.json()["people"]], ["p1"])
         linked = await self.client.get("/v1/permissions", params={"view": "pending", "requestId": "pending-3"})
         self.assertEqual([item["id"] for item in linked.json()["items"]], ["pending-3"])
         decided = await self.client.get("/v1/permissions", params={"view": "pending", "requestId": "decided"})
         self.assertEqual(decided.json()["total"], 0)
+        self.assertIsNone(decided.json()["oldestPendingAt"])
