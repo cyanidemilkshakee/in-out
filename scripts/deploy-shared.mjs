@@ -43,7 +43,7 @@ function ipv4Integer(value, name) {
   if (!isIPv4(value)) throw new Error(`${name} must be an IPv4 address.`);
   return value.split(".").reduce((result, octet) => (result << 8n) | BigInt(octet), 0n);
 }
-const ingressSubnet = (process.env.SHARED_INGRESS_SUBNET || "172.30.250.0/29").trim();
+const ingressSubnet = (process.env.SHARED_INGRESS_SUBNET || "10.255.250.0/29").trim();
 const subnetMatch = ingressSubnet.match(/^(.+)\/(\d{1,2})$/);
 if (!subnetMatch) throw new Error("SHARED_INGRESS_SUBNET must use IPv4 CIDR notation.");
 const subnetAddress = ipv4Integer(subnetMatch[1], "SHARED_INGRESS_SUBNET");
@@ -52,7 +52,7 @@ if (prefix < 16 || prefix > 29) throw new Error("SHARED_INGRESS_SUBNET prefix mu
 const blockSize = 1n << BigInt(32 - prefix);
 const networkAddress = subnetAddress - (subnetAddress % blockSize);
 if (networkAddress !== subnetAddress) throw new Error("SHARED_INGRESS_SUBNET must be aligned to its CIDR boundary.");
-const caddyAddress = ipv4Integer(process.env.SHARED_CADDY_IP || "172.30.250.2", "SHARED_CADDY_IP");
+const caddyAddress = ipv4Integer(process.env.SHARED_CADDY_IP || "10.255.250.2", "SHARED_CADDY_IP");
 if (caddyAddress <= networkAddress + 1n || caddyAddress >= networkAddress + blockSize - 1n) {
   throw new Error("SHARED_CADDY_IP must be a usable host address in SHARED_INGRESS_SUBNET (not its gateway, network or broadcast address).");
 }

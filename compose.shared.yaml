@@ -19,7 +19,7 @@ services:
       - "443:443/udp"
     networks:
       ingress:
-        ipv4_address: ${SHARED_CADDY_IP:-172.30.250.2}
+        ipv4_address: ${SHARED_CADDY_IP:-10.255.250.2}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

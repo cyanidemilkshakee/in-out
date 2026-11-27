@@ -1,0 +1,8 @@
+{
+  "issuer": "https://accounts.zoho.com",
+  "authorization_endpoint": "https://accounts.zoho.com/oauth/v2/auth",
+  "token_endpoint": "https://accounts.zoho.com/oauth/v2/token",
+  "introspection_endpoint": "https://accounts.zoho.com/oauth/v2/introspect",
+  "userinfo_endpoint": "https://accounts.zoho.com/oauth/v2/userinfo",
+  "jwks_uri": "https://accounts.zoho.com/oauth/v2/keys"
+}

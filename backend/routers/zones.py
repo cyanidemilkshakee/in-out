@@ -59,8 +59,6 @@ async def _master_admin_context(
 
 def _zone_id(name: str) -> str:
     value = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:48].rstrip("-")
-    if value.startswith("zone-"):
-        value = value[5:]
     if not value or not _ZONE_ID.fullmatch(value):
         raise HTTPException(status_code=422, detail="Zone name must produce a valid zone ID")
     return value

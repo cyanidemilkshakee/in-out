@@ -20,8 +20,8 @@ const featureSecrets = {
   auth: ["AUTH_SECRET"],
   keycloak: ["KEYCLOAK_CLIENT_SECRET", "KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD", "KEYCLOAK_PASSWORD_UPDATE_CLIENT_SECRET"],
   "keycloak-admin": ["KEYCLOAK_ADMIN_SERVICE_CLIENT_SECRET"],
-  invitations: ["KEYCLOAK_INVITE_CLIENT_SECRET"],
 };
+const setupSecrets = ["KEYCLOAK_INVITE_CLIENT_SECRET"];
 
 async function initializeEnvironmentFile() {
   let created = false;
@@ -313,7 +313,9 @@ async function generateMissingSecretsAndSyncUrls({ feature, urlsOnly }) {
     PYTHON_API_URL: `http://127.0.0.1:${configuredPort(source, "PYTHON_API_PORT", "1002")}`,
     KEYCLOAK_PUBLIC_URL: `http://auth.localhost:${configuredPort(source, "KEYCLOAK_PORT", "1005")}`,
   } : {};
-  const secrets = new Set(urlsOnly ? [] : feature === "all" ? Object.values(featureSecrets).flat() : featureSecrets[feature]);
+  const secrets = new Set(urlsOnly ? [] : feature === "all"
+    ? [...Object.values(featureSecrets).flat(), ...setupSecrets]
+    : featureSecrets[feature]);
   let filled = 0;
   const filledKeys = [];
   const foundKeys = new Set();

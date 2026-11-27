@@ -25,7 +25,7 @@ services:
       INOUT_GATEWAY_REDIS_PASSWORD: ${REDIS_GATEWAY_PASSWORD:?Generate REDIS_GATEWAY_PASSWORD}
       # Trust forwarded client IPs only from Caddy's isolated ingress address.
       # Direct localhost and other Docker-network callers still use their peer IP.
-      KONG_TRUSTED_IPS: ${SHARED_CADDY_IP:-172.30.250.2}
+      KONG_TRUSTED_IPS: ${SHARED_CADDY_IP:-10.255.250.2}
       KONG_REAL_IP_HEADER: X-Forwarded-For
       KONG_REAL_IP_RECURSIVE: "on"
       KONG_NGINX_HTTP_CLIENT_MAX_BODY_SIZE: 1m
@@ -350,7 +350,6 @@ services:
       - KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME=${KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME:-setup-admin}
       - KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD=${KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD:-}
       - DEMO_CREDENTIALS_PATH=/output/full-demo-accounts.csv
-      - DEMO_EXPORT_CREDENTIALS=${DEMO_EXPORT_CREDENTIALS:-false}
     volumes:
       - ./.local-test-accounts:/output
     command: ["python", "seed_full_demo.py", "--reset", "--provision-keycloak"]
@@ -686,7 +685,7 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: ${SHARED_INGRESS_SUBNET:-172.30.250.0/29}
+        - subnet: ${SHARED_INGRESS_SUBNET:-10.255.250.0/29}
   web:
     internal: true
   mail:

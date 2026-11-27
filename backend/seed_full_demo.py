@@ -1134,12 +1134,10 @@ async def main() -> None:
     parser.add_argument("--reset", action="store_true", help="Required: truncate application tables, preserving migrations/Keycloak/Temporal")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--provision-keycloak", action="store_true", help="Create or refresh local test identities through the Keycloak Admin API")
-    source.add_argument("--identities", type=Path, help="Use a JSON identity map already provisioned in Keycloak")
-    parser.add_argument("--export-credentials", action="store_true", help="Save demo login credentials in an owner-only CSV")
+    source.add_argument("--identities", type=Path, help="Use an identity map already provisioned in Keycloak; passwords are unavailable for export")
     args = parser.parse_args()
-    export_credentials = args.export_credentials or os.getenv("DEMO_EXPORT_CREDENTIALS") == "true"
-    if export_credentials and not args.provision_keycloak:
-        parser.error("--export-credentials requires --provision-keycloak")
+    # Passwords exist only during provisioning, so always export them there.
+    export_credentials = args.provision_keycloak
     if not args.reset:
         parser.error("--reset is required because this full fixture replaces all application records")
     if not DATABASE_URL:

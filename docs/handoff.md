@@ -16,7 +16,7 @@ docker compose up --build -d --wait
 npm run keycloak:prepare
 ```
 
-`setup:prepare` runs the self-contained `scripts/setup-prepare.mjs`: it runs `npm ci`, creates `.env` from `.env.example` only when missing, and fills blank generated secrets without printing them. Review `.env` before starting services. It does not reset an existing Compose database volume; use a separate clone/folder and a unique `COMPOSE_PROJECT_NAME` for an onboarding rehearsal. Do not reuse an operational project to simulate a new install.
+`setup:prepare` runs the self-contained `scripts/setup-prepare.mjs`: it runs `npm ci`, creates `.env` from `.env.example` only when missing, and fills blank generated secrets (including the invitation client secret) without printing them. Review `.env` before starting services. It does not reset an existing Compose database volume; use a separate clone/folder and a unique `COMPOSE_PROJECT_NAME` for an onboarding rehearsal. Do not reuse an operational project to simulate a new install.
 
 The bootstrap Keycloak administrator is created when the Keycloak database is first initialized and is the account used by maintenance scripts. Keep its credentials in `.env` and update them there if its Keycloak password changes. A human must create the first `inout` realm user, assign `master-admin`, and then sign in. To prepare scanning, use **Manage users** as master-admin to assign the operator an active checkpoint in an authorized zone; save, sign in as that operator, and verify `/terminal` displays the assigned checkpoint. Zoho setup requires the Zoho client credentials and matching redirect URI. Demo fixtures are optional; their manual destructive steps are in the README.
 

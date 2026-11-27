@@ -889,7 +889,7 @@ export function UserManagement({ isMasterAdmin, stepUpExpiresAt, stepUpDurationM
                 {zoneMessage ? <p className={styles.statusMessage} data-kind={zoneMessage.kind} role={zoneMessage.kind === "error" ? "alert" : "status"}>{zoneMessage.kind === "success" ? <Check size={18} aria-hidden="true" /> : null}{zoneMessage.text}</p> : null}
                 {showZoneForm ? zoneCreateForm : null}
                 <div className={styles.zoneListItems}>
-              {zoneGroups.filter(({ memberCount }) => !hasAccountFilters || memberCount > 0).map(({ zone, checkpoints: zoneCheckpoints, zoneAdmins, memberCount }) => <article className={styles.zoneCard} key={zone.id}>
+              {zoneGroups.map(({ zone, checkpoints: zoneCheckpoints, zoneAdmins, memberCount }) => <article className={styles.zoneCard} key={zone.id}>
                 <div className={styles.zoneHeading}>
                   <div className={styles.zoneTitle}>
                     <span className={styles.zoneIcon}><MapPin size={21} aria-hidden="true" /></span>
