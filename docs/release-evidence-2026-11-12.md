@@ -1,5 +1,7 @@
 # Release evidence — 2026-11-12
 
+> Historical snapshot only. This report is tied to the local working tree described below, not the current `phase3` tip or the remediation edits made during the 30 November handoff review. Its test and image-scan results must not be treated as current release evidence.
+
 ## Scope and release status
 
 This evidence describes the local `phase3` working tree based on `127d659839a02916b63c3be1fa5887190862359c`, with uncommitted files. It is not tied to a clean, immutable commit. Verification host: Windows/PowerShell, Node `v22.14.0`, Docker Desktop `4.99.0`, Engine `29.9.3` (API `1.56`), Compose `5.7.0`. No GitHub Actions run is attached to this snapshot.

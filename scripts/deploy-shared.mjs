@@ -70,9 +70,13 @@ if (adminUrl) {
   }
 }
 
-const hasBootstrapAdmin = Boolean(process.env.KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME?.trim() && process.env.KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD?.trim());
-if (!hasBootstrapAdmin) {
+const bootstrapAdminUsername = process.env.KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME?.trim();
+const bootstrapAdminPassword = process.env.KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD ?? "";
+if (!bootstrapAdminUsername || !bootstrapAdminPassword.trim()) {
   throw new Error("Set KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME and KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD in .env before shared deployment.");
+}
+if (bootstrapAdminPassword.length < 32) {
+  throw new Error("KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD must be at least 32 characters before shared deployment. For an existing Keycloak realm, rotate the password in Keycloak first, then update .env; do not generate a replacement against a saved realm.");
 }
 
 const accountSecret = process.env.KEYCLOAK_ADMIN_SERVICE_CLIENT_SECRET;

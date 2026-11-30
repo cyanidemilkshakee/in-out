@@ -1,6 +1,7 @@
 """Durable workflow fixture; prepare, restart server, then complete and replay."""
 import argparse
 import asyncio
+import os
 from datetime import timedelta
 
 from temporalio import activity, workflow
@@ -50,8 +51,13 @@ async def run(args):
                 task_queue=TASK_QUEUE, execution_timeout=timedelta(minutes=15))
             for _ in range(60):
                 if await handle.query(DurableFixture.stage):
-                    print("PASS: workflow persisted its first activity and is awaiting a signal")
-                    return
+                    print("PASS: workflow persisted its first activity and is awaiting a signal", flush=True)
+                    # This phase models a worker process crash/restart while a
+                    # durable workflow is waiting for an external signal. A
+                    # graceful worker drain would correctly wait for that
+                    # workflow to finish, so terminate this disposable fixture
+                    # process after confirming the server persisted its state.
+                    os._exit(0)
                 await asyncio.sleep(0.5)
             raise AssertionError("Workflow did not reach its durable wait")
         handle = client.get_workflow_handle(WORKFLOW_ID)

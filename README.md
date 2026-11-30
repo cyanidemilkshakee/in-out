@@ -14,6 +14,7 @@ InOut is an inbound/outbound management system for an organization’s branches.
 - [Operations and maintenance](#operations-and-maintenance)
 - [Coordinated backup and restore](docs/backup-restore.md)
 - [Engineer handoff and current readiness](docs/handoff.md)
+- [Latest local release evidence](docs/release-evidence-2026-11-30.md)
 - [Troubleshooting](#troubleshooting)
 - [Main documentation](#main-documentation)
 
@@ -34,9 +35,11 @@ docker compose up --build -d --wait
 npm run keycloak:prepare
 ```
 
-`setup:prepare` invokes one self-contained file, `scripts/setup-prepare.mjs`. That file runs `npm ci`, creates `.env` from `.env.example` only if it is missing, then fills blank generated secrets and syncs default local URLs without printing secret values. It performs the environment setup directly rather than invoking the separate npm commands. `npm run env:init` and `npm run env:secrets:generate` remain available for those individual tasks. Review `.env` after preparation. This command does not start Docker or configure Keycloak. When `.env` is first created, interactive setup offers optional SMTP configuration for invitation mail. SMTP passwords are masked while typing and never printed; noninteractive setup skips the prompt. Change SMTP values later directly in `.env`, then recreate the services that consume them. The Compose command builds and starts services, applies migrations, and initializes reference data. `keycloak:prepare` applies and checks the required Keycloak configuration through the loopback-only admin gateway. Use `setup:prepare` for a fresh installation; for an existing database, preserve its matching `.env` and secrets.
+`setup:prepare` invokes one self-contained file, `scripts/setup-prepare.mjs`. That file runs `npm ci`, creates `.env` from `.env.example` only if it is missing, then fills blank generated secrets—including the Keycloak bootstrap administrator password—with independent random values and syncs default local URLs without printing secret values. It performs the environment setup directly rather than invoking the separate npm commands. `npm run env:init` and `npm run env:secrets:generate` remain available for those individual tasks. Review `.env` after preparation. This command does not start Docker or configure Keycloak. When `.env` is first created, interactive setup offers optional SMTP configuration for invitation mail. SMTP passwords are masked while typing and never printed; noninteractive setup skips the prompt. Change SMTP values later directly in `.env`, then recreate the services that consume them. The Compose command builds and starts services, applies migrations, and initializes reference data. `keycloak:prepare` applies and checks the required Keycloak configuration through the loopback-only admin gateway. Use `setup:prepare` for a fresh installation; for an existing database, preserve its matching `.env` and secrets.
 
 The Keycloak bootstrap administrator is also the administrator used by maintenance scripts. Keep its `KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME` and `KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD` values active in `.env`; no second Keycloak administrator credential pair is required by the app scripts.
+
+The bootstrap password is generated during fresh setup and must be at least 32 characters for shared deployment. The earlier `.env.example` contained a weak sample password. If an existing Keycloak realm was initialized with that value, treat it as exposed: rotate the password in Keycloak first, then update `.env`. Setup does not rotate credentials already stored by Keycloak.
 
 Then open [Keycloak administration](http://auth.localhost:1009/admin/master/console/), create the first application user in the `inout` realm, and assign `master-admin`. This application account is distinct from the Keycloak administrator. Configure Zoho separately if company sign-in is needed. For an existing installation, keep its matching `.env` and follow the existing-volume maintenance instructions below; `docker compose up` does not reset data.
 
@@ -48,7 +51,7 @@ Existing databases and realms require [existing-volume maintenance](#existing-vo
 npm run setup:prepare
 ```
 
-This runs dependency installation, creates `.env` if missing, then fills blank app-generated secret fields with independent random URL-safe values, including `KEYCLOAK_INVITE_CLIENT_SECRET`. Existing nonblank values stay unchanged; provider-issued credentials such as SMTP passwords are never generated. For an existing installation, preserve `.env` and keep its invitation secret matched with the saved Keycloak client secret. Do not fill blank database or Keycloak bootstrap values unless you have confirmed they match persisted services. The default application URL is `http://app.localhost:1008`. Never commit `.env`; this process does not rotate passwords or client secrets already saved in a database or provider.
+This runs dependency installation, creates `.env` if missing, then fills blank app-generated secret fields with independent random URL-safe values, including the Keycloak bootstrap administrator password and `KEYCLOAK_INVITE_CLIENT_SECRET`. Generated secrets are 32 random bytes encoded as URL-safe text. Existing nonblank values stay unchanged; provider-issued credentials such as SMTP passwords are never generated. For an existing installation, preserve `.env` and keep its secrets matched with the saved Keycloak and database credentials. Do not regenerate credentials for persisted services unless you coordinate the corresponding rotation there first. The shared deployment command rejects a Keycloak bootstrap password shorter than 32 characters. The default application URL is `http://app.localhost:1008`. Never commit `.env`; this process does not rotate passwords or client secrets already saved in a database or provider.
 
 `KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME` and `KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD` create Keycloak's initial master-realm administrator and are also used by maintenance scripts, including demo seeding. Keep them in `.env` while the installation uses those scripts. If the password changes in Keycloak, update the matching `.env` value. If a secret has been exposed in a screenshot or shared, replace the credential in Keycloak and update `.env` before restarting dependent services.
 
@@ -267,7 +270,7 @@ Prometheus loads the Kong monitoring rules in [infrastructure/observability/aler
 | --- | --- |
 | `POSTGRES_PASSWORD` | Provisioning administrator credential; application services receive separate scoped credentials |
 | `APP_DB_PASSWORD`, `MIGRATION_DB_PASSWORD`, `KEYCLOAK_DB_PASSWORD`, `TEMPORAL_DB_PASSWORD` | Independent URL-safe credentials for application DML, migrations, identity persistence and workflow persistence |
-| `REDIS_QUOTA_PASSWORD`, `REDIS_EVENTS_PASSWORD`, `REDIS_GATEWAY_PASSWORD` | Independent Redis ACL credentials for data/behavior/leases, presence events, and Kong request counters |
+| `REDIS_QUOTA_PASSWORD`, `REDIS_EVENTS_PASSWORD`, `REDIS_GATEWAY_PASSWORD` | Independent Redis ACL credentials for quota/behavior/leases and auth-revocation markers, presence events, and Kong request counters |
 | `AUTH_SECRET` | Encrypts/authenticates Auth.js session cookies |
 | `AUTH_TRUST_HOST` | Auth.js host handling; Compose supplies this for the local stack |
 | `KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME`, `KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD` | Creates the initial master-realm administrator and authenticates Keycloak maintenance scripts |
@@ -460,7 +463,7 @@ docker compose up -d --no-deps --force-recreate --wait kong
 
 Verify the effective running image with `docker compose images keycloak`, then test sign-in/refresh/logout, account security, user-management unlock/lock/expiry, and `http://auth.localhost:1005/admin/realms/inout/users` returning `404` even with a valid administrator token. The loopback maintenance gateway starts by default; stop it after provider checks if it is not otherwise in use. If migration or validation fails, stop the new Keycloak instance and restore the pre-upgrade database into a fresh volume before starting the old image. Keycloak does not support downgrading an already-migrated database; [rollback requires restoring the backup](https://www.keycloak.org/docs/latest/upgrading/index.html#_prepare-for-upgrade).
 
-Current working-tree checks from **2026-11-12** are recorded in [Release evidence](docs/release-evidence-2026-11-12.md). They include passing, failing and unrun checks; they are not a release approval or evidence for a clean final commit.
+The last recorded working-tree checks, from **2026-11-12**, are in [Release evidence](docs/release-evidence-2026-11-12.md). They include passing, failing and unrun checks; they are historical results, not a release approval or evidence for the current candidate.
 
 Historical verification on **2026-11-05**: **245 frontend tests** and **365 backend tests** passed; the backend discovered 634 tests and skipped 269 integration tests. TypeScript checking, the Next.js 15.5.29 production build, and the three synthetic localhost HTTP suites (sign-in, password updates, and security boundaries) passed. Cross-zone checks cover checkpoint grants, analytics, shared hardware custody, warning resets, restriction releases, and rule changes. Docker was unavailable, so real database/cache/Temporal checks and the Keycloak 26.8.1 provider build/runtime suite were not executed; no live deployment or policy repair was applied. The user deferred the administration-authority and terminal-storage redesigns; those redesigns remain deferred.
 

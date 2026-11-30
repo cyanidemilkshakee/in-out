@@ -45,6 +45,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker compose -p inout-keycloak-test -f keycloak/compose.test.yaml run --build --rm tests
+      - name: Scan assembled Keycloak runtime
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
+        with:
+          version: v0.69.3
+          image-ref: inout-keycloak:26.8.2
+          scanners: vuln
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '1'
       - if: always()
         run: docker compose -p inout-keycloak-test -f keycloak/compose.test.yaml down --volumes
 

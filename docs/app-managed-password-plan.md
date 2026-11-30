@@ -13,7 +13,7 @@ This is a custom authentication protocol built with Keycloak extension APIs. It 
    docker compose -p inout-keycloak-test -f keycloak/compose.test.yaml down --volumes
    ```
 
-   On 12 November 2026, all 21 tests passed on 26.8.2 after the app client was configured with Keycloak's built-in `kc-admin-api` default scope. The prior 26.8.1 failures are historical and superseded by this result; see [current release evidence](release-evidence-2026-11-12.md). The Authentication SPI is internal and can change between releases.
+   On 12 November 2026, all 21 tests passed on 26.8.2 after the app client was configured with Keycloak's built-in `kc-admin-api` default scope. The prior 26.8.1 failures are historical and superseded by that result; see the [12 November release evidence](release-evidence-2026-11-12.md). This is historical compatibility evidence, not a check of the current candidate. The Authentication SPI is internal and can change between releases.
 2. Preserve `KEYCLOAK_CLIENT_SECRET` from the existing confidential `inout-frontend` client. The app authenticates its private provider calls with this secret. Do not expose it, interaction tickets or provider tokens to browser JavaScript.
 3. Through the loopback maintenance gateway, run `npm run keycloak:interactions:apply` and `npm run keycloak:interactions:check`. Both first authenticate a read-only `GET /realms/inout/inout-auth/status` probe, verify the exact provider/protocol version and check that no realm/global OAuth client policy is enabled. A missing/mismatched provider, malformed policy response or enabled policy stops configuration before any writes. No policy is disabled automatically.
 4. Configuration enables `inout.app-interactions.enabled=true`, disables Direct Access Grants, retains confidential-client authentication and S256 browser code flow, and preserves existing secrets, unrelated attributes, scope mappings and return URLs. `keycloak:app-sign-in:apply` now uses the same readiness gate and cannot re-enable password grants. Keycloak 26.8.2 also requires the account administration service token to include its built-in `kc-admin-api` scope and realm Admin API audience; the realm template provides it for new installs and `npm run keycloak:account:repair` applies and verifies it on existing installs.
@@ -55,7 +55,7 @@ Successful temporary setup returns to ordinary app sign-in with the username pre
 
 ## Validation
 
-The latest local results are recorded in [release evidence dated 2026-11-12](release-evidence-2026-11-12.md). The 21-test Keycloak 26.8.2 result supersedes older provider-version checks below; older dates are retained as historical evidence only.
+The last recorded local results are in [release evidence dated 2026-11-12](release-evidence-2026-11-12.md). The 21-test Keycloak 26.8.2 result supersedes older provider-version checks below; all results there are historical and do not cover the current candidate.
 
 `npm test` covers bridge token validation and configuration regressions, including refusal to change clients before an authenticated version probe. `npm run test:keycloak:interactions` runs configuration checks alone. After `npm run build`, use the built-app authentication/password HTTP harnesses with isolated provider/lease stubs. Backend lease regressions are in `backend/tests/test_password_update_locks.py`.
 

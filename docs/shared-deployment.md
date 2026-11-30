@@ -4,6 +4,8 @@ This guide adds public browser access to the existing Compose services. It does 
 
 **Deployment status:** the shared-host configuration is a prepared deployment package, not a verified live installation. The example hostnames below must be replaced with the actual Nivetti DNS names and TLS must be exercised on that host. Until HTTPS login, refresh, logout, temporary-password setup, operator scan, administrator approval, and restart persistence are verified there, shared production use is pending. Keep the local stack bound to loopback.
 
+The deployment preflight requires a Keycloak bootstrap administrator password of at least 32 characters. A fresh `npm run setup:prepare` generates it; an existing installation must rotate it in Keycloak first and then update the matching `.env` value. The deployment script refuses shorter values before starting or changing services.
+
 ## Configure the host
 
 Use two DNS names that resolve to the deployment host. Configure the same names in `.env` so Caddy's virtual hosts, Keycloak's advertised hostname, Auth.js sessions, and verified token issuers agree:

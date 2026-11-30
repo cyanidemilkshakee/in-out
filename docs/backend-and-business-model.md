@@ -323,7 +323,7 @@ Management step-up offers 5, 10, 15, 20, 30, or 60 minutes. A signed intent bind
 
 Master administrators bypass the ordinary user-management step-up window. Zone administrators may change only an existing in-scope operator's enabled state and checkpoint. Master administrators manage eligible accounts' identity fields, application roles, passwords, sessions, and deletion. Accounts carrying the application `master-admin` role are protected from ordinary managed-account edits. Pending, expired, or revoked invitation accounts must use the invitation lifecycle instead of the normal access-edit operation.
 
-Human administrator bearer tokens still authorize ordinary Keycloak administration calls. Public invitation acceptance instead uses a dedicated confidential invitation service account. These are different authority models with different exposure. The earlier proposal to move all user-management authority into a backend-only service account remains deferred in the repository's security plan.
+An authenticated InOut administrator supplies the identity and application permissions for user-management requests; the API checks zone scope and step-up requirements, then uses the server-only `inout-user-admin` service account for Keycloak Admin REST calls. Public invitation acceptance uses its own confidential service account with a separate purpose and credential.
 
 Sources: [zone authorization](../backend/zone_access.py), [permission route validation](../backend/routers/permissions.py), [step-up proofs](../lib/userManagementStepUp.ts), [backend proof checks](../backend/user_management_step_up.py), [window locks](../backend/user_management_locks.py), [Keycloak administration](../backend/routers/keycloak_admin.py), [deferred security decisions](security-remediation-plan.md).
 
@@ -783,7 +783,7 @@ The following distinctions matter when presenting or extending the current proje
 | Attendance versus chart breaks | Different interval definitions and minute rounding apply | Reusing one calculation for both changes business outcomes |
 | Commercial isolation | Zones represent branches inside the application model | A multi-customer hosted service needs an explicit tenant design |
 
-The two earlier security proposals remain relevant design decisions. The user-management proposal would replace human provider-administration authority with a backend-only identity. The storage proposal would encrypt retained browser evidence. The current repository records both as deferred.
+The backend-only user-management service identity is implemented and provisioned by the Keycloak account repair workflow. Encryption for retained browser evidence remains a deferred security proposal; see the [security remediation plan](security-remediation-plan.md).
 
 Sources: [scan path](../backend/terminal_scans.py), [movement routes](../backend/routers/movements.py), [schema](../backend/schemas.py), [read-only rules](../backend/routers/alerts.py), [retired user creation](../backend/routers/keycloak_admin.py), [retired Zoho API](../app/api/zoho-approvals/route.ts), [deferred security plan](security-remediation-plan.md).
 

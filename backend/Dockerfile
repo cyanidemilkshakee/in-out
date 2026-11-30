@@ -2,7 +2,7 @@
 
 # Resolve and install dependencies outside the runtime image.  The lockfile is
 # copied before the application source so dependency layers stay cacheable.
-FROM python:3.13-slim-trixie AS builder
+FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -28,7 +28,7 @@ RUN python -m compileall -q -d /app /build
 
 # Runtime image: contains the interpreter, production virtualenv, and source,
 # but no uv, compiler, headers, or dependency resolver cache.
-FROM python:3.13-slim-trixie AS runtime
+FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS runtime
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -36,12 +36,9 @@ ENV PATH="/opt/venv/bin:$PATH" \
 
 WORKDIR /app
 
-# Runtime never installs packages. Remove pip and its bundled fallback wheel,
-# whose private dependencies are independent of the audited application lock.
-RUN apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1' \
-    && rm -rf /var/lib/apt/lists/* \
+# Runtime never installs packages. Apply Alpine security updates, then remove
+# pip and its bundled fallback wheel, which are outside the locked app runtime.
+RUN apk upgrade --no-cache \
     && python -m pip uninstall --yes pip \
     && rm -rf /usr/local/lib/python3.13/ensurepip
 
