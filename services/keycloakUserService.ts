@@ -31,6 +31,14 @@ async function request<T>(method: "GET" | "POST", body?: unknown, query?: string
 export type ManagedUserPage = { items: ManagedUser[]; first: number; max: number; hasMore: boolean; nextFirst: number | null };
 export const MANAGED_USER_PAGE_SIZE = 25;
 
+export async function getInvitationSetup(signal: AbortSignal): Promise<boolean> {
+  const response = await fetch("/api/invitations?status=1", { cache: "no-store", signal });
+  if (!response.ok) throw new Error("Invitation setup could not be checked.");
+  const { configured } = await response.json();
+  if (typeof configured !== "boolean") throw new Error("Invitation setup could not be checked.");
+  return configured;
+}
+
 async function invitationRequest<T>(body: unknown): Promise<T> {
   const response = await fetch("/api/invitations", {
     method: "POST",

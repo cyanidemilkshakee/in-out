@@ -16,6 +16,7 @@
     "db:up": "docker compose up -d --wait postgres-primary",
     "db:down": "docker compose down",
     "setup:prepare": "node scripts/setup-prepare.mjs --prepare",
+    "ports:configure": "node scripts/configure-ports.mjs",
     "env:init": "node scripts/setup-prepare.mjs --init-only",
     "env:urls:sync": "node scripts/setup-prepare.mjs --urls-only",
     "deploy:shared": "node scripts/deploy-shared.mjs",

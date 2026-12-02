@@ -53,7 +53,8 @@ class InteractionTests(unittest.TestCase):
         for options in ({}, {"auth": httpx.BasicAuth("inout-frontend", "incorrect-fixture-secret")},
                         {"auth": CLIENT, "headers": {"Origin": "http://foreign.invalid"}}):
             self.assertEqual(self.client.get(BASE + "/status", **options).status_code, 401)
-        for path in ("status", "prepare", "verify", "token", "%76erify"):
+        self.assertEqual(self.post("zoho-status", {}).json(), {"configured": False})
+        for path in ("status", "prepare", "verify", "token", "required-actions", "zoho-status", "%76erify"):
             denied = self.client.get("http://auth.fixture:1014/realms/inout/inout-auth/" + path)
             self.assertEqual(denied.status_code, 404)
         path = "/clients/" + self.frontend["id"]
@@ -278,24 +279,32 @@ class InteractionTests(unittest.TestCase):
             self.assertNotIn(new_password, json.dumps([failed_events, success_events]))
             self.user["password"] = new_password
             self.fixture.admin_request("PUT", path, json={"requiredActions": ["UPDATE_PASSWORD", "CONFIGURE_TOTP"]}).raise_for_status()
-            blocked = self.post("verify", {"mode": "setup", "username": self.user["username"],
-                "currentPassword": new_password, "newPassword": secrets.token_urlsafe(32), "expectedSubject": self.user["id"]})
-            self.assertEqual(blocked.status_code, 401)
-            self.assertEqual(sorted(self.fixture.admin_request("GET", path).json()["requiredActions"]), ["CONFIGURE_TOTP", "UPDATE_PASSWORD"])
+            next_password = secrets.token_urlsafe(32)
+            completed_with_other_action = self.post("verify", {"mode": "setup", "username": self.user["username"],
+                "currentPassword": new_password, "newPassword": next_password, "expectedSubject": self.user["id"]})
+            self.assertEqual(completed_with_other_action.status_code, 200, completed_with_other_action.text)
+            self.assertEqual(self.fixture.admin_request("GET", path).json()["requiredActions"], ["CONFIGURE_TOTP"])
+            self.user["password"] = next_password
+            still_blocked = self.proof()
+            self.assertEqual(still_blocked.status_code, 409)
+            self.assertEqual(still_blocked.json(), {"error": "not_ready", "subject": self.user["id"]})
         finally:
             self.fixture.admin_request("PUT", "", json={"passwordPolicy": original_policy}).raise_for_status()
             self.fixture.admin_request("PUT", path, json={"requiredActions": []}).raise_for_status()
 
-    def test_unsupported_totp_enrollment_fails_closed(self):
+    def test_pending_totp_requires_browser_continuation(self):
         user_path = "/users/" + self.user["id"]
         self.fixture.admin_request("PUT", user_path, json={"requiredActions": ["CONFIGURE_TOTP"]}).raise_for_status()
         try:
             blocked = self.proof()
             self.assertEqual(blocked.status_code, 409)
-            self.assertEqual(blocked.json(), {"error": "not_ready"})
+            self.assertEqual(blocked.json(), {"error": "not_ready", "subject": self.user["id"]})
             self.assertNotIn("code", blocked.json())
+            self.assertEqual(self.post("required-actions", {"subject": self.user["id"]}).status_code, 409)
         finally:
             self.fixture.admin_request("PUT", user_path, json={"requiredActions": []}).raise_for_status()
+        self.assertEqual(self.post("required-actions", {"subject": self.user["id"]}).json(), {"ok": True})
+
     def test_zz_expired_code_cannot_issue_session(self):
         code = self.proof().json()["code"]
         time.sleep(31)

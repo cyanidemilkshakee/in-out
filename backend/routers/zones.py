@@ -1,6 +1,7 @@
 """Organization-zone administration for the master-admin role."""
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
@@ -23,6 +24,7 @@ from models import (
 from zone_access import admin_zone_ids
 
 router = APIRouter(prefix="/v1/zones", tags=["organization zones"])
+logger = logging.getLogger(__name__)
 _bearer = HTTPBearer(auto_error=False)
 _ZONE_ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
@@ -62,6 +64,23 @@ def _zone_id(name: str) -> str:
     if not value or not _ZONE_ID.fullmatch(value):
         raise HTTPException(status_code=422, detail="Zone name must produce a valid zone ID")
     return value
+
+
+async def _available_zone_id(db: AsyncSession, base_id: str) -> str:
+    """Keep readable slugs while avoiding retired or legacy checkpoint IDs."""
+    for suffix in range(1, 10_001):
+        if suffix == 1:
+            candidate = base_id
+        else:
+            ending = f"-{suffix}"
+            candidate = f"{base_id[:48 - len(ending)].rstrip('-')}{ending}"
+        if await db.scalar(select(OrganizationZone.id).where(
+            OrganizationZone.id == candidate).limit(1)) is not None:
+            continue
+        checkpoint_ids = (f"{candidate}-1", f"{candidate}-2")
+        if await db.scalar(select(Checkpoint.id).where(Checkpoint.id.in_(checkpoint_ids)).limit(1)) is None:
+            return candidate
+    raise HTTPException(status_code=409, detail="Could not allocate a unique ID for this zone")
 
 
 def _zone_audit(zone: OrganizationZone, actor: dict[str, Any], action: str, now: datetime) -> AuditEvent:
@@ -138,16 +157,19 @@ async def create_zone(
     db: AsyncSession = Depends(get_db),
     actor: dict[str, Any] = Depends(_master_admin_context),
 ) -> dict[str, Any]:
-    zone_id = _zone_id(payload.name)
     try:
         await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("organization-zone-registry", 0))))
         duplicate_name = await db.scalar(select(OrganizationZone.id).where(
             func.lower(OrganizationZone.name) == payload.name.casefold()).limit(1))
-        if duplicate_name or await db.get(OrganizationZone, zone_id) is not None:
-            raise HTTPException(status_code=409, detail="A zone with this name or ID already exists")
+        if duplicate_name:
+            raise HTTPException(status_code=409, detail="A zone with this name already exists")
+        zone_id = await _available_zone_id(db, _zone_id(payload.name))
         now = datetime.now(timezone.utc)
         zone = OrganizationZone(id=zone_id, name=payload.name, active=True, created_by=actor.get("sub"))
         db.add(zone)
+        # The checkpoint rows have no ORM relationship to the zone, so make
+        # the parent row visible in this transaction before inserting them.
+        await db.flush([zone])
         for number, gate_type, gate_label, required in (
             (1, "front_gate", "Front Gate", True),
             (2, "back_gate", "Back Gate", False),
@@ -177,7 +199,16 @@ async def create_zone(
         raise
     except IntegrityError as error:
         await db.rollback()
-        raise HTTPException(status_code=409, detail="Zone or its default checkpoint IDs already exist") from error
+        constraint = getattr(error.orig, "constraint_name", None) or getattr(
+            getattr(error.orig, "diag", None), "constraint_name", None)
+        if constraint in {"organization_zones_pkey", "organization_zones_name_key",
+                "checkpoints_pkey", "uq_checkpoint_zone_number"}:
+            raise HTTPException(status_code=409,
+                detail="A zone or one of its default checkpoint IDs is already in use") from error
+        logger.error("Zone creation failed due to an unexpected database constraint", extra={
+            "constraint": constraint if isinstance(constraint, str) else "unknown",
+        })
+        raise HTTPException(status_code=500, detail="Zone could not be created. Please try again.") from error
     except Exception:
         await db.rollback()
         raise

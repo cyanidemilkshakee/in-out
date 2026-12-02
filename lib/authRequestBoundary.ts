@@ -1,3 +1,5 @@
+import { ACCOUNT_CONTINUATION_PROVIDER } from "./keycloakAccountContinuation";
+
 export const AUTH_BODY_MAX_BYTES = 8 * 1024;
 export const AUTH_BODY_TIMEOUT_MS = 5_000;
 
@@ -118,8 +120,9 @@ function validateAuthorizationQuery(url: URL, query: Map<string, string>) {
   // Keep client, redirect, response, scope and security parameters server-owned.
   // Match the same repeated/trailing slash forms that Auth.js accepts.
   const path = url.pathname.split('/').filter(Boolean).join('/');
-  if (path === 'api/auth/signin/keycloak-password-setup' || path === 'api/auth/signin/keycloak-password-change') {
-    // The AIA itself is fixed in the server-side provider configuration.
+  if (path === 'api/auth/signin/keycloak-password-setup' || path === 'api/auth/signin/keycloak-password-change' ||
+      path === `api/auth/signin/${ACCOUNT_CONTINUATION_PROVIDER}`) {
+    // Authorization parameters are fixed in the server-side provider configuration.
     // Only a same-origin callback destination may be supplied by the browser.
     for (const name of query.keys()) {
       if (name !== 'callbackUrl') throw new AuthRequestError('Authentication parameters are invalid.', 400);

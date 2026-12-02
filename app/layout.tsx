@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
 import "./globals.css";
+import SessionRevocationMonitor from "./SessionRevocationMonitor";
 
 const urbanist = localFont({
   src: "./fonts/urbanist-latin.woff2",
@@ -26,7 +27,10 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className={urbanist.variable}>
-      <body>{children}</body>
+      <body>
+        <SessionRevocationMonitor />
+        {children}
+      </body>
     </html>
   );
 }

@@ -14,6 +14,7 @@ const cookieName = "authjs.session-token";
 const intentCookieName = "inout_user_management_step_up";
 const lockCookieName = "inout_user_management_step_up_lock";
 const browserSsoCookieName = "inout_browser_sso";
+const accountContinuationCookieName = "inout_account_continuation";
 const stepUpDurations = [5, 10, 15, 20, 30, 60];
 const cachedAccessTokens = new Map();
 const accessToken = (role) => {
@@ -59,6 +60,9 @@ const largeRefreshToken = randomBytes(2100).toString("base64url");
 let callbackSubject = "test-user";
 let callbackRoles = ["zone-admin"];
 let callbackActionStatus = "success";
+let zohoConfigured = true;
+let invitationDeliveryConfigured = false;
+let pendingRequiredActions = false;
 async function largeAdminAccessToken(subject = "test-user", authTime, sessionId, roles = ["zone-admin"]) {
   return new SignJWT({ typ: "Bearer", azp: "inout-frontend", realm_access: { roles },
     ...(authTime === undefined ? {} : { auth_time: authTime }),
@@ -145,6 +149,17 @@ const upstream = createServer(async (req, res) => {
     if (url.pathname.startsWith("/realms/inout/inout-auth/")) {
       assert.equal(req.headers.authorization, "Basic " + Buffer.from("inout-frontend:test-client-secret").toString("base64"));
       interaction = JSON.parse(body);
+      if (url.pathname.endsWith("/zoho-status")) {
+        assert.deepEqual(interaction, {});
+        res.end(JSON.stringify({ configured: zohoConfigured }));
+        return;
+      }
+      if (url.pathname.endsWith("/required-actions")) {
+        assert.deepEqual(interaction, { subject: "test-user" });
+        res.writeHead(pendingRequiredActions ? 409 : 200).end(JSON.stringify(
+          pendingRequiredActions ? { error: "not_ready" } : { ok: true }));
+        return;
+      }
       if (url.pathname.endsWith("/token")) {
         const grant = interactionGrants.get(interaction.code);
         interactionGrants.delete(interaction.code);
@@ -171,6 +186,10 @@ const upstream = createServer(async (req, res) => {
       }
       if (username === "setup-required") {
         res.writeHead(409).end(JSON.stringify({ error: "account_setup_required" }));
+        return;
+      }
+      if (username === "security-setup-required") {
+        res.writeHead(409).end(JSON.stringify({ error: "not_ready", subject: "test-user" }));
         return;
       }
       const subject = username === "different-admin" ? "different-admin" : "test-user";
@@ -247,6 +266,11 @@ const upstream = createServer(async (req, res) => {
   if (req.url === "/v1/admin/profile") {
     upstreamTokens.push(req.headers.authorization);
     res.end(JSON.stringify({ id: "test-profile", name: "Test user", email: "test@example.invalid" }));
+    return;
+  }
+  if (req.url === "/v1/invitations/status") {
+    assert.equal(req.headers.authorization, `Bearer ${accessToken("master-admin")}`);
+    res.end(JSON.stringify({ configured: invitationDeliveryConfigured }));
     return;
   }
   if (req.url === "/v1/admin/profile/availability" && req.method === "PATCH") {
@@ -567,9 +591,30 @@ try {
   }
   assert.ok(ready, "Isolated app readiness timed out");
   const providers = await (await request("/api/auth/providers")).json();
-  assert.deepEqual(Object.keys(providers).sort(), ["credentials", "keycloak", "keycloak-password-change", "keycloak-password-setup"],
-    "Credentials, ordinary OIDC, and both fixed password-action providers must be configured");
+  assert.deepEqual(Object.keys(providers).sort(),
+    ["credentials", "keycloak", "keycloak-password-change", "keycloak-password-setup", "keycloak-required-actions"],
+    "Credentials, ordinary OIDC, password actions, and the required-action provider must be configured");
   const loginHtml = await (await request("/login")).text();
+  {
+    const jar = new Map();
+    const csrf = await request("/api/auth/csrf");
+    applyResponseCookies(jar, csrf);
+    const { csrfToken } = await csrf.json();
+    zohoConfigured = false;
+    try {
+      const started = await request("/api/auth/signin/keycloak", jarHeader(jar), {
+        method: "POST", headers: { Origin: appUrl, "Content-Type": "application/x-www-form-urlencoded", "X-Auth-Return-Redirect": "1" },
+        body: new URLSearchParams({ csrfToken, callbackUrl: "/terminal" }).toString(),
+      });
+      assert.equal((await started.json()).url, appUrl + "/login/zoho-not-configured");
+      assert.equal(started.headers.getSetCookie().length, 0);
+      const notice = await request("/login/zoho-not-configured");
+      assert.equal(notice.status, 200);
+      assert.match(await notice.text(), /Zoho is not configured as an identity provider/);
+    } finally {
+      zohoConfigured = true;
+    }
+  }
   assert.ok(/name="username"/.test(loginHtml) && /name="password"/.test(loginHtml), "The app must render its own username and password form");
   assert.match(loginHtml, /<form(?=[^>]*method="post")(?=[^>]*action="\/api\/auth\/callback\/credentials")[^>]*>/i,
     "Native submission before hydration must never put passwords or one-time codes in a GET URL");
@@ -614,6 +659,22 @@ try {
     }
   }
   assert.equal((await request("/api/profile")).status, 401);
+  {
+    const endpoint = "/api/invitations?status=1";
+    assert.equal((await request(endpoint)).status, 401);
+    const adminCookie = await sessionCookie({
+      roles: ["master-admin"], access_token: accessToken("master-admin"), expires_at: Math.floor(Date.now() / 1000) + 600,
+    });
+    for (const [delivery, provider, expected] of [[false, true, false], [true, false, false], [true, true, true]]) {
+      invitationDeliveryConfigured = delivery;
+      zohoConfigured = provider;
+      const status = await request(endpoint, adminCookie);
+      assert.equal(status.status, 200);
+      assert.deepEqual(await status.json(), { configured: expected });
+    }
+    invitationDeliveryConfigured = false;
+    zohoConfigured = true;
+  }
   assert.equal(new URL((await request("/account")).headers.get("location"), appUrl).pathname, "/login");
   assert.equal(new URL((await request("/terminal")).headers.get("location"), appUrl).pathname, "/login");
 
@@ -628,6 +689,70 @@ try {
     assert.equal([...failedJar.keys()].some((name) => name === cookieName || name.startsWith(`${cookieName}.`)), false,
       "Invalid credentials, OTP, provider tokens, and incomplete accounts must never issue an app session");
     assert.equal((await request("/api/profile", jarHeader(failedJar))).status, 401);
+  }
+  {
+    const provider = "keycloak-required-actions";
+    const startPath = `/api/auth/signin/${provider}`;
+    const callbackPath = `/api/auth/callback/${provider}`;
+    async function startContinuation(jar, path = startPath) {
+      const csrf = await request("/api/auth/csrf", jarHeader(jar));
+      applyResponseCookies(jar, csrf);
+      const { csrfToken } = await csrf.json();
+      const start = await request(path, jarHeader(jar), {
+        method: "POST",
+        headers: { Origin: appUrl, "Content-Type": "application/x-www-form-urlencoded", "X-Auth-Return-Redirect": "1" },
+        body: new URLSearchParams({ csrfToken, callbackUrl: "/terminal?checkpoint=fixture" }).toString(),
+      });
+      applyResponseCookies(jar, start);
+      return start;
+    }
+    const unproven = new Map();
+    await submitCredentials(unproven, { username: "security-setup-required", password: "wrong-password" });
+    const refused = new URL((await (await startContinuation(unproven)).json()).url);
+    assert.equal(refused.origin, appUrl);
+    assert.ok(!unproven.has(accountContinuationCookieName) && !unproven.has("authjs.state"));
+    for (const outcome of ["success", "pending", "different-subject", "cancelled", "missing-proof"]) {
+      const jar = new Map();
+      const verified = await submitCredentials(jar, { username: "security-setup-required" });
+      assert.equal(verified.destination.searchParams.get("code"), "account_action_required");
+      const proof = responseCookie(verified.response, accountContinuationCookieName);
+      assert.match(proof, /HttpOnly/i);
+      assert.match(proof, /Path=\/api\/auth(?:;|$)/i);
+      assert.equal(sessionJarEntries(jar).length, 0);
+      assert.equal((await startContinuation(jar, startPath + "?kc_action=DELETE_ACCOUNT")).status, 400);
+      const start = await startContinuation(jar);
+      const authorization = new URL((await start.json()).url);
+      assert.equal(authorization.origin, upstreamUrl);
+      assert.equal(authorization.searchParams.get("redirect_uri"), appUrl + callbackPath);
+      assert.equal(authorization.searchParams.get("kc_idp_hint"), "");
+      assert.equal(authorization.searchParams.has("kc_action"), false);
+      assert.equal(authorization.searchParams.get("prompt"), "login");
+      assert.equal(authorization.searchParams.get("code_challenge_method"), "S256");
+      assert.equal(sessionJarEntries(jar).length, 0);
+      const providerResponse = await fetch(authorization, { redirect: "manual" });
+      const callback = new URL(providerResponse.headers.get("location"));
+      if (outcome === "cancelled") {
+        callback.searchParams.delete("code");
+        callback.searchParams.set("error", "access_denied");
+      }
+      if (outcome === "missing-proof") jar.delete(accountContinuationCookieName);
+      pendingRequiredActions = outcome === "pending";
+      callbackSubject = outcome === "different-subject" ? "different-admin" : "test-user";
+      const returned = await request(callback.pathname + callback.search, jarHeader(jar));
+      applyResponseCookies(jar, returned);
+      assert.equal(jar.has(accountContinuationCookieName), false);
+      if (outcome === "success") {
+        assert.equal(returned.headers.get("location"), appUrl + "/terminal?checkpoint=fixture");
+        assert.equal((await decodeJarSession(jar)).sub, "test-user");
+        assert.ok(jar.has(browserSsoCookieName));
+      } else {
+        assert.equal(new URL(returned.headers.get("location")).searchParams.get("error"), "required_actions_incomplete");
+        assert.equal(sessionJarEntries(jar).length, 0);
+        assert.equal(jar.has(browserSsoCookieName), false);
+      }
+    }
+    pendingRequiredActions = false;
+    callbackSubject = "test-user";
   }
   const ownFormJar = new Map();
   let releaseAvailability;
@@ -1348,7 +1473,7 @@ try {
   assert.equal(revocationRequests.length, revocationsBefore + 1, "Own-form logout must revoke the provider refresh token server-side");
   assert.equal(revocationRequests.at(-1), ownFormSession.refresh_token);
   assert.equal((await request("/api/profile", jarHeader(ownLogoutJar))).status, 401);
-  console.log("Keycloak HTTP checks passed: own sign-in form, credential/OTP failures and success, signed token/account binding, generic errors, direct refresh-token revocation, six own-form re-authentication windows and extension, session isolation/refresh, role routing, terminal assignments, signed intent/proof forwarding, strict expiry, Origin/CSRF/body denial, lock persistence, canceled renewal, cookie tampering, large chunked-cookie protected routes, two optional synthetic OIDC setup/unlock callbacks, rejected OAuth state and signed session mismatch, temporary-cookie cleanup, stable session chunks, the 64 KiB header bound, and data/write/stream Retry-After forwarding.");
+  console.log("Keycloak HTTP checks passed: own sign-in form, credential/OTP failures and success, account-bound required-action continuation, signed token/account binding, generic errors, direct refresh-token revocation, six own-form re-authentication windows and extension, session isolation/refresh, role routing, terminal assignments, signed intent/proof forwarding, strict expiry, Origin/CSRF/body denial, lock persistence, canceled renewal, cookie tampering, large chunked-cookie protected routes, two optional synthetic OIDC setup/unlock callbacks, rejected OAuth state and signed session mismatch, temporary-cookie cleanup, stable session chunks, the 64 KiB header bound, and data/write/stream Retry-After forwarding.");
 } catch (error) {
   // The server uses only synthetic credentials, but redact them even in errors.
   console.error(diagnostics.replaceAll(secret, "[redacted]").replace(/Bearer\s+\S+/g, "Bearer [redacted]")

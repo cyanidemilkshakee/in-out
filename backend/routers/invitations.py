@@ -37,6 +37,7 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{40,64}$")
 _PENDING = "pending"
 _ACCEPTED = "accepted"
 _REVOKED = "revoked"
+_INVITATIONS_UNCONFIGURED = "Zoho invitations are optional and are not set up here. You can create an account with a password."
 
 
 def _normalize_invite_email(value: str) -> str:
@@ -224,6 +225,23 @@ async def _require_invite_scope(db: AsyncSession, actor: dict, user_id: str, rol
         raise HTTPException(404, "Invitation was not found")
 
 
+@router.get("/status", include_in_schema=False)
+async def invitation_status(_actor: dict = Depends(verify_admin_request)) -> dict[str, bool]:
+    try:
+        ensure_invitation_mail_ready()
+        await _invite_service_token()
+    except HTTPException:
+        return {"configured": False}
+    return {"configured": True}
+
+
+def _require_invitation_mail() -> None:
+    try:
+        ensure_invitation_mail_ready()
+    except HTTPException as error:
+        raise HTTPException(503, _INVITATIONS_UNCONFIGURED) from error
+
+
 @router.get("")
 async def list_invitations(
     search: str = Query("", max_length=100),
@@ -295,7 +313,9 @@ async def create_invitation(payload: InviteCreateRequest,
         zone_ids = await validate_registered_zones(db, payload.zone_ids)
         checkpoint_id = None
 
-    ensure_invitation_mail_ready()
+    _require_invitation_mail()
+    await keycloak_admin._lock_identity_values(db, [payload.email])
+    await keycloak_admin._assert_no_pending_identity_reservations(db, [payload.email])
     previous_roles: list[str] = []
     existing = await _find_user_by_email(token, payload.email)
     created = existing is None
@@ -314,6 +334,7 @@ async def create_invitation(payload: InviteCreateRequest,
 
     invite_token, token_hash, expires_at = _new_invite_values()
     if created:
+        await keycloak_admin._assert_identity_values_available(token, [payload.email])
         creation = await keycloak_admin._request(token, "POST", "users", {
             "username": payload.email, "firstName": payload.first_name, "lastName": payload.last_name,
             "email": payload.email, "enabled": False, "emailVerified": False,
@@ -394,7 +415,7 @@ async def create_invitation(payload: InviteCreateRequest,
 async def resend_invitation(user_id: str, token: str = Depends(keycloak_admin._admin_context),
     payload: InviteResendRequest = Body(default=InviteResendRequest()),
     db: AsyncSession = Depends(get_db), actor: dict = Depends(verify_admin_request)) -> dict[str, Any]:
-    ensure_invitation_mail_ready()
+    _require_invitation_mail()
     await keycloak_admin._lock_user(db, user_id)
     current_response = await keycloak_admin._request(token, "GET", f"users/{quote(user_id, safe='')}")
     current = current_response.json()
@@ -412,33 +433,44 @@ async def resend_invitation(user_id: str, token: str = Depends(keycloak_admin._a
         invite_state not in {_PENDING, "expired", _REVOKED} and not legacy_disabled_account
     ):
         raise HTTPException(409, "Only a pending or revoked invitation can be resent")
-    previous_email = current.get("email", "")
+    previous_email = current.get("email") or ""
+    previous_username = current.get("username") or ""
     requested_email = payload.email or previous_email
     if not requested_email:
         raise HTTPException(422, "Set an email address before resending the invitation")
-    if requested_email != previous_email:
+    email_changed = requested_email.casefold() != previous_email.casefold()
+    requested_username = requested_email if previous_username.casefold() == previous_email.casefold() else previous_username
+    identity_changed = (email_changed or requested_username.casefold() != previous_username.casefold())
+    if email_changed:
         if not has_master_admin_role(actor):
             raise HTTPException(403, "Only a master-admin can change an invitation email address")
-        existing = await _find_user_by_email(token, requested_email)
-        if existing is not None and existing.get("id") != user_id:
-            raise HTTPException(409, "Another Keycloak account already uses this email address")
+    if identity_changed:
+        await keycloak_admin._lock_identity_values(db,
+            [previous_username, previous_email, requested_username, requested_email])
+        await keycloak_admin._assert_no_pending_identity_reservations(db, [requested_username, requested_email])
+        await keycloak_admin._assert_identity_values_available(
+            token, [requested_username, requested_email], exclude_user_id=user_id)
     invite_token, token_hash, expires_at = _new_invite_values()
     await keycloak_admin._request(token, "PUT", f"users/{quote(user_id, safe='')}", {
-        **current, "email": requested_email,
-        "emailVerified": current.get("emailVerified", False) if requested_email == previous_email else False,
+        **current, "username": requested_username, "email": requested_email,
+        "emailVerified": current.get("emailVerified", False) if not email_changed else False,
         "enabled": False,
         "attributes": _attributes_with_invite(current, token_hash, expires_at),
     })
     saved_response = await keycloak_admin._request(token, "GET", f"users/{quote(user_id, safe='')}")
     saved = saved_response.json()
-    if not isinstance(saved, dict) or not _invitation_state_was_saved(saved, token_hash, expires_at):
+    if (not isinstance(saved, dict) or
+            str(saved.get("username", "")).casefold() != requested_username.casefold() or
+            str(saved.get("email", "")).casefold() != requested_email.casefold() or
+            not _invitation_state_was_saved(saved, token_hash, expires_at)):
         try:
             await keycloak_admin._request(token, "PUT", f"users/{quote(user_id, safe='')}", current)
         except Exception:
             logger.exception("Failed to restore account after Keycloak discarded invitation state for %s", user_id)
         _raise_invitation_state_not_saved()
+    current["username"] = requested_username
     current["email"] = requested_email
-    if requested_email != previous_email:
+    if email_changed:
         current["emailVerified"] = False
     current["enabled"] = False
     current["attributes"] = _attributes_with_invite(current, token_hash, expires_at)

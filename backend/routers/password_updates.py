@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from config import settings
 from redis_client import get_redis_pool
+from routers import keycloak_admin
 
 
 router = APIRouter()
@@ -81,7 +82,7 @@ async def _verified_body(request: Request) -> dict:
         if (not isinstance(subject, str) or not 1 <= len(subject) <= 128
                 or any(ord(char) < 32 or ord(char) == 127 for char in subject)
                 or not isinstance(lease_id, str) or not isinstance(action, str)
-                or action not in {"acquire", "release"}):
+                or action not in {"acquire", "release", "invalidate"}):
             raise ValueError("Invalid values")
         subject.encode("utf-8")
         parsed = uuid.UUID(lease_id)
@@ -95,7 +96,7 @@ async def _verified_body(request: Request) -> dict:
 @router.post("/internal/password-updates/lease", include_in_schema=False)
 async def password_update_lease(request: Request) -> dict:
     try:
-        async with asyncio.timeout(4):
+        async with asyncio.timeout(20):
             payload = await _verified_body(request)
             key = "inout:security-limits:password-update:lease:" + hashlib.sha256(
                 payload["subject"].encode("utf-8")).hexdigest()
@@ -104,8 +105,17 @@ async def password_update_lease(request: Request) -> dict:
                 if not await redis.set(key, payload["leaseId"], nx=True, ex=_LEASE_SECONDS):
                     raise HTTPException(409, "A password update is already in progress. Try again.",
                                         headers={"Retry-After": "5"})
-            else:
+            elif payload["action"] == "release":
                 await redis.eval(_RELEASE_SCRIPT, 1, key, payload["leaseId"])
+            else:
+                if await redis.get(key) != payload["leaseId"]:
+                    raise HTTPException(409, "The password update lease expired. Sign in again before retrying.")
+                token = await keycloak_admin._admin_service_token()
+                logout_error, revocation_error = await keycloak_admin._invalidate_user_sessions(
+                    token, payload["subject"])
+                if logout_error is not None or revocation_error is not None:
+                    raise HTTPException(503,
+                        "Password changed, but existing sessions could not be fully terminated. Contact an administrator.")
             return {"ok": True}
     except HTTPException:
         raise

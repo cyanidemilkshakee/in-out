@@ -41,6 +41,7 @@ test("interaction apply disables password grants and preserves secrets, browser 
   assert.equal(state.client.attributes["inout.app-interactions.enabled"], "true");
   assert.equal(state.client.attributes.custom, "preserved");
   assert.equal(state.client.standardFlowEnabled, true);
+  assert.ok(state.client.redirectUris.includes("https://app.fixture/api/auth/callback/keycloak-required-actions"));
   assert.equal(state.native.enabled, true, "The old app may still need the native client before rollout");
   assert.ok(!state.writes.some(write => write.body.secret));
   state.writes.length = 0;

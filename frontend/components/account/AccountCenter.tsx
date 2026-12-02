@@ -34,6 +34,15 @@ function readableCredentialType(type: string) {
   return labels[type] ?? type.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
+function submitAppLogout() {
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = "/logout";
+  form.hidden = true;
+  document.body.appendChild(form);
+  form.submit();
+}
+
 export function AccountCenter() {
   const [data, setData] = useState<AccountData | null>(PREVIEW_DATA);
   const loading = false;
@@ -85,6 +94,7 @@ export function AccountCenter() {
     }
     passwordPending.current = true;
     setBusy(true); setNotice(null);
+    let signOutAfterChange = false;
     try {
       const csrfToken = await getCsrfToken();
       if (!csrfToken) throw new Error("Password change could not be prepared.");
@@ -103,7 +113,8 @@ export function AccountCenter() {
       if (!result || typeof result !== "object" || !("ok" in result) || result.ok !== true) {
         throw new Error("Password change was not confirmed.");
       }
-      setPasswordNotice({ kind: "success", text: "Your password was updated successfully." });
+      setPasswordNotice({ kind: "success", text: "Password updated. Signing out of all sessions…" });
+      signOutAfterChange = true;
     } catch {
       setPasswordNotice({ kind: "error", text: "Unable to update your password. Please try again." });
     } finally {
@@ -111,6 +122,7 @@ export function AccountCenter() {
       passwordPending.current = false;
       setBusy(false);
     }
+    if (signOutAfterChange) submitAppLogout();
   }
 
   async function saveCredentialLabel() {

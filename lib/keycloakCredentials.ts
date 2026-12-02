@@ -5,7 +5,8 @@ export type CredentialsFailureCode = "credentials" | "account_setup_required" | 
 export type CredentialsFailureStage = "verify_request" | "verify_http" | "verify_payload" |
   "token_request" | "token_http" | "token_payload" | "token_validation" | "internal"
 export class KeycloakCredentialsError extends Error {
-  constructor(readonly code: CredentialsFailureCode, readonly stage?: CredentialsFailureStage, readonly providerStatus?: number) {
+  constructor(readonly code: CredentialsFailureCode, readonly stage?: CredentialsFailureStage,
+    readonly providerStatus?: number, readonly subject?: string) {
     super("Sign-in could not be completed.")
   }
 }
@@ -55,7 +56,10 @@ export async function authenticateKeycloakCredentials(
       const error = await proof.json().catch(() => null)
       if (proof.status === 409 && error?.error === "account_setup_required") throw new KeycloakCredentialsError("account_setup_required")
       if (proof.status === 409 && error?.error === "profile_setup_required") throw new KeycloakCredentialsError("profile_setup_required")
-      if (proof.status === 409 && error?.error === "not_ready") throw new KeycloakCredentialsError("account_action_required")
+      if (proof.status === 409 && error?.error === "not_ready") {
+        throw new KeycloakCredentialsError("account_action_required", undefined, undefined,
+          validInteractionSubject(error.subject) ? error.subject : undefined)
+      }
       if (proof.status === 401 && error?.error === "credentials") throw new KeycloakCredentialsError("credentials")
       throw new KeycloakCredentialsError("service_unavailable", "verify_http", proof.status)
     }

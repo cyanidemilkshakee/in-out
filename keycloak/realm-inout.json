@@ -49,7 +49,8 @@
       "redirectUris": [
         "${INOUT_APP_URL}/api/auth/callback/keycloak",
         "${INOUT_APP_URL}/api/auth/callback/keycloak-password-setup",
-        "${INOUT_APP_URL}/api/auth/callback/keycloak-password-change"
+        "${INOUT_APP_URL}/api/auth/callback/keycloak-password-change",
+        "${INOUT_APP_URL}/api/auth/callback/keycloak-required-actions"
       ],
       "webOrigins": [
         "${INOUT_APP_URL}"

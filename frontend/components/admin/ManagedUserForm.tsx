@@ -32,15 +32,19 @@ type FormProps = {
   zones: OrganizationZone[];
 };
 
-function IdentityFields({ form, onChange, creating, requireProfile = false }: Pick<FormProps, "form" | "onChange"> & { creating: boolean; requireProfile?: boolean }) {
+function IdentityFields({ form, onChange, creating, allowUsername = false, requireProfile = false }: Pick<FormProps, "form" | "onChange"> & { creating: boolean; allowUsername?: boolean; requireProfile?: boolean }) {
+  function changeEmail(email: string) {
+    const usernameFollowsEmail = allowUsername && form.username.trim().toLowerCase() === form.email.trim().toLowerCase();
+    onChange({ ...form, email, ...(usernameFollowsEmail ? { username: email } : {}) });
+  }
   return (
     <section className={styles.section} aria-label="Profile details">
       <div className={styles.twoColumn}>
         <label className={styles.field}><span>First name</span><input required={requireProfile} maxLength={100} autoComplete="given-name" value={form.firstName} onChange={(event) => onChange({ ...form, firstName: event.target.value })} /></label>
         <label className={styles.field}><span>Last name</span><input required={requireProfile} maxLength={100} autoComplete="family-name" value={form.lastName} onChange={(event) => onChange({ ...form, lastName: event.target.value })} /></label>
       </div>
-      {creating ? <label className={styles.field}><span>Username</span><input required minLength={3} maxLength={64} pattern={"[A-Za-z0-9._\\-]+"} autoComplete="username" autoCapitalize="none" spellCheck={false} value={form.username} onChange={(event) => onChange({ ...form, username: event.target.value })} /></label> : null}
-      <label className={styles.field}><span>Email</span><input required={requireProfile} type="email" maxLength={320} autoComplete="email" value={form.email} onChange={(event) => onChange({ ...form, email: event.target.value })} /></label>
+      {creating || allowUsername ? <label className={styles.field}><span>Username</span><input required minLength={3} maxLength={creating ? 64 : 254} pattern={creating ? "[A-Za-z0-9._-]+" : "\\S+"} autoComplete="username" autoCapitalize="none" spellCheck={false} value={form.username} onChange={(event) => onChange({ ...form, username: event.target.value })} /></label> : null}
+      <label className={styles.field}><span>Email</span><input required={requireProfile} type="email" maxLength={254} autoComplete="email" value={form.email} onChange={(event) => changeEmail(event.target.value)} /></label>
     </section>
   );
 }
@@ -114,7 +118,7 @@ function AccessFields({ form, onChange, checkpoints, zones, showEnabled = true, 
   );
 }
 
-export function CreateUserForm({ form, onChange, busy, onSubmit, onCancel, checkpoints, zones, mode, onModeChange, restrictedToOperator = false }: FormProps & { onCancel: () => void; mode: ManagedUserCreateMode; onModeChange: (mode: ManagedUserCreateMode) => void; restrictedToOperator?: boolean }) {
+export function CreateUserForm({ form, onChange, busy, onSubmit, onCancel, checkpoints, zones, mode, onModeChange, invitationAllowed, invitationHint, restrictedToOperator = false }: FormProps & { onCancel: () => void; mode: ManagedUserCreateMode; onModeChange: (mode: ManagedUserCreateMode) => void; invitationAllowed: boolean; invitationHint?: string; restrictedToOperator?: boolean }) {
   return <form className={styles.form} aria-busy={busy} onSubmit={onSubmit}>
     <fieldset className={styles.fields} disabled={busy}>
       <fieldset className={styles.creationMode}>
@@ -125,8 +129,8 @@ export function CreateUserForm({ form, onChange, busy, onSubmit, onCancel, check
             <span><strong>Create with password</strong><small>Set Keycloak sign-in credentials now.</small></span>
           </label>
           <label className={styles.creationModeOption} data-selected={mode === "zoho"}>
-            <input type="radio" name="managed-user-creation-mode" value="zoho" checked={mode === "zoho"} onChange={() => { onChange({ ...form, password: "" }); onModeChange("zoho"); }} />
-            <span><strong>Invite with Zoho</strong><small>Send a one-time link to activate with Zoho.</small></span>
+            <input type="radio" name="managed-user-creation-mode" value="zoho" checked={mode === "zoho"} disabled={!invitationAllowed} onChange={() => { onChange({ ...form, password: "" }); onModeChange("zoho"); }} />
+            <span><strong>Invite with Zoho</strong><small>{invitationHint ?? "Send a one-time link to activate with Zoho."}</small></span>
           </label>
         </div>
       </fieldset>
@@ -158,7 +162,7 @@ export function CreateUserForm({ form, onChange, busy, onSubmit, onCancel, check
   </form>;
 }
 
-export function UserDetailsForm({ form, onChange, busy, onSubmit, accessOnly = false, checkpoints, zones }: FormProps & { accessOnly?: boolean }) {
+export function UserDetailsForm({ form, onChange, busy, onSubmit, accessOnly = false, allowUsername = false, checkpoints, zones }: FormProps & { accessOnly?: boolean; allowUsername?: boolean }) {
   if (accessOnly) {
     return <form className={styles.form} aria-busy={busy} onSubmit={onSubmit}>
       <fieldset className={styles.fields} disabled={busy}>
@@ -173,7 +177,7 @@ export function UserDetailsForm({ form, onChange, busy, onSubmit, accessOnly = f
   }
   return <form className={styles.form} aria-busy={busy} onSubmit={onSubmit}>
     <fieldset className={styles.fields} disabled={busy}>
-      <IdentityFields form={form} onChange={onChange} creating={false} />
+      <IdentityFields form={form} onChange={onChange} creating={false} allowUsername={allowUsername} />
       <AccessFields form={form} onChange={onChange} checkpoints={checkpoints} zones={zones} showEnabled={false} />
       <div className={styles.footer}><button className={styles.submitButton} type="submit">Save changes</button></div>
     </fieldset>

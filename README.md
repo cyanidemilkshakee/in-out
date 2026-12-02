@@ -61,9 +61,11 @@ Sign-in stays on the application's `/login` page with its own username/password 
 
 For an existing realm, startup import does not overwrite clients: first install and verify the matching extension image, then coordinate the app cutover with `npm run keycloak:interactions:apply` through the maintenance gateway in step 3 and verify with `npm run keycloak:interactions:check`. Configuration authenticates an exact protocol/version readiness probe before writes, enables the app-interaction client attribute and disables password grants while preserving secrets, scope mappings, unrelated attributes and exact return URLs. Standard Flow with S256 remains available for OIDC and provider recovery. The older `keycloak:app-sign-in` commands use the same readiness gate and cannot re-enable Direct Access Grants. Postman's public client keeps password grants disabled; implicit flow and service accounts remain disabled for the application.
 
-The account page's profile, email, authenticator-enrollment, passkey, recovery-code, locale, and identity-provider controls remain **UI previews**. Required-action selections in Manage users are also preview-only. Password changes use the app's `POST /api/auth/password/update`: current or temporary password, new password/confirmation and OTP when configured. The server pins the user ID and acquires its private API/Redis lease, then the extension verifies credentials, required actions and policy and changes credentials inside its provider transaction. No administrative reset service is used. Setup accepts only `UPDATE_PASSWORD` and returns to normal sign-in; ordinary changes require the current verified session subject and preserve its identity and administrator window. Unsupported required actions fail closed. Lost write responses are not retried automatically. External administration/federated writes do not participate in the app lease. See [the custom protocol, deployment sequence and operating limits](docs/app-managed-password-plan.md).
+The account page's profile, email, authenticator-enrollment, passkey, recovery-code, locale, and identity-provider controls remain **UI previews**. Required-action selections in Manage users are also preview-only. During sign-in, **Continue to Keycloak** guides users through remaining required actions, including email verification, authenticator enrollment, and passkey registration. Password changes use the app's `POST /api/auth/password/update`: current or temporary password, new password/confirmation and OTP when configured. The server pins the user ID and acquires its private API/Redis lease, then the extension verifies credentials, required actions and policy and changes credentials inside its provider transaction. No administrative reset service is used. Temporary-password setup stays in the app even when other required actions are pending: it clears only `UPDATE_PASSWORD`, creates no session, and leaves all other actions blocking sign-in. Ordinary changes require the current verified session subject and preserve its identity and administrator window. Lost write responses are not retried automatically. External administration/federated writes do not participate in the app lease. See [the custom protocol, deployment sequence and operating limits](docs/app-managed-password-plan.md).
 
-To send Keycloak recovery emails, configure the `inout` realm's Email settings in the Keycloak administration console with the `KEYCLOAK_SMTP_*` values from `.env`. These values are not applied to Keycloak automatically. Without an SMTP host and sender address, Keycloak cannot deliver reset emails. For an SMTP service outside Docker's internal networks, add `compose.keycloak-smtp.yaml` when starting the stack; it gives only Keycloak outbound connectivity.
+Keycloak uses its realm Email settings for verification and password recovery. Add your SMTP sender to `.env`, then run `node scripts/setup-keycloak.mjs --action recovery --apply` or configure the sender in the Keycloak administration console. InOut checks for a sender before changing a user's email address. For an external SMTP service, use `compose.keycloak-smtp.yaml` to give Keycloak outbound connectivity.
+
+The Keycloak setup enables security keys as a second-factor option in the app's active browser flow. To apply and verify this setting on an existing realm, run `node scripts/setup-keycloak.mjs --action webauthn --apply`, then run the same command with `--check`.
 
 ### 2. Build and start
 
@@ -114,7 +116,7 @@ npm run keycloak:app-sign-in:apply
 npm run keycloak:app-sign-in:check
 ```
 
-The URL command adds the HTTPS app callback, password setup/change callbacks, web origin and logout return URLs while preserving existing client settings. The app-sign-in command also updates the client base URL and verifies the app-managed sign-in extension. Set Zoho's authorized redirect/callback URL to `https://auth.example.com/realms/inout/broker/zoho/endpoint`, then verify sign-in and logout through the HTTPS app domain. New realms import the configured URLs at initial creation; existing realms are not overwritten by Keycloak's startup import.
+The URL command adds the HTTPS app callback, password and required-action callbacks, web origin and logout return URLs while preserving existing client settings. The app-sign-in command also updates the client base URL and verifies the app-managed sign-in extension. Set Zoho's authorized redirect/callback URL to `https://auth.example.com/realms/inout/broker/zoho/endpoint`, then verify sign-in and logout through the HTTPS app domain. New realms import the configured URLs at initial creation; existing realms are not overwritten by Keycloak's startup import.
 
 Do not expose the Keycloak administration listener through this public Caddy config. On the server, use `http://auth.localhost:1009/admin/master/console/`. For remote maintenance, create an SSH tunnel such as `ssh -L 1009:127.0.0.1:1009 user@server`, then open the same local URL. If maintenance scripts must run from another machine, configure `KEYCLOAK_ADMIN_ORIGIN` to an HTTPS endpoint on a private/VPN-only proxy that forwards only to the loopback admin gateway; the scripts reject arbitrary origins and non-local HTTP.
 
@@ -224,7 +226,7 @@ Resetting PostgreSQL does not reset Keycloak users or realm settings. After a da
 
 # Usage and features
 
-- **Manage users and branches:** master-admins manage organization zones and zone admins; zone admins manage checkpoints and operators in their zones.
+- **Manage users and branches:** master-admins manage organization zones and zone admins; zone admins manage checkpoints and operators in their zones. Master-admins can edit managed users' usernames and email addresses; the app checks both values against other accounts, releases changed values for reuse, re-verifies a changed email, and ends active sessions after an identity change. Invitation usernames continue to follow their email addresses.
 - **Register and control access:** create employee, visitor, and hardware records; grant checkpoint access and review permission requests.
 - **Operate checkpoints:** scan barcodes, make entry/exit decisions, submit manual reviews, and retain movement history.
 - **Detect and review issues:** evaluate attendance and visitor rules, group alert events, review warnings, and track audit history.
@@ -246,7 +248,7 @@ The application roles are `master-admin` (organization-wide administration), `zo
 
 ## Local port allocation
 
-Host-facing ports bind to loopback in the `1001–1011` block. Container-side listeners use `1012–1100`; ports `1037–1100` are reserved for future services.
+By default, host-facing ports bind to loopback in the `1001–1011` block; `npm run ports:configure` can assign other available host ports. Container-side listeners use `1012–1100`; ports `1037–1100` are reserved for future services. Ports `80` and `443` are reserved for the shared Caddy HTTPS edge.
 
 | Host access | Host port | Container-side path |
 | --- | ---: | --- |
@@ -260,6 +262,8 @@ Host-facing ports bind to loopback in the `1001–1011` block. Container-side li
 | Container-only services | — | Kong status 1017; PostgreSQL 1020; Redis 1021; Temporal 1024–1034 |
 
 Prometheus loads the Kong monitoring rules in [infrastructure/observability/alerts.yml](infrastructure/observability/alerts.yml). When the observability profile is running, inspect their current state at `http://localhost:1010/alerts`. External notification routing is intentionally not configured; application alerts remain available in the admin Alert Command Center.
+
+To view and change loopback host ports, run `npm run ports:configure`. It first lists each configured service, its `.env` variable and port, and whether that port is currently bound on loopback. Then choose row numbers to change; press Enter at a port prompt to keep it. For a targeted non-interactive change, use `npm run ports:configure -- --app 8080 --keycloak 8085 --yes`. Supported flags are `--app`, `--api`, `--keycloak`, `--keycloak-admin`, `--terminal-tls`, `--temporal-ui`, and `--prometheus`. Use `default` as a flag value to restore that service's default port. The command checks for duplicate assignments and probes newly selected ports on `127.0.0.1`, updates the corresponding local `AUTH_URL`, `INOUT_APP_URL`, `PYTHON_API_URL`, `KEYCLOAK_PUBLIC_URL`, and `KEYCLOAK_ADMIN_CONSOLE_URL` values when they use the built-in local hostnames, and preserves custom HTTPS URLs. It edits only `.env`; it does not expose ports beyond loopback, change container listener ports, or restart services. An `in use` status may be this app's own container; a `free` status means no process is bound there at the time of the check. After reviewing the displayed changes, apply them with the same Compose files and profiles used to run the stack (for the default local stack, `docker compose up -d`).
 
 # Configuration
 ## Environment variables

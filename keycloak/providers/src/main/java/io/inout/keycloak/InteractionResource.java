@@ -119,6 +119,16 @@ public final class InteractionResource {
         });
     }
 
+    @POST @Path("zoho-status") @Consumes(MediaType.APPLICATION_JSON)
+    public Response zohoStatus(InputStream input) {
+        return boundary(() -> {
+            client(false);
+            body(input, Set.of());
+            var provider = session.identityProviders().getByAlias("zoho");
+            return reply(200, Map.of("configured", provider != null && provider.isEnabled()));
+        });
+    }
+
     @POST @Path("verify") @Consumes(MediaType.APPLICATION_JSON)
     public Response verify(InputStream input) {
         return boundary(() -> {
@@ -180,8 +190,18 @@ public final class InteractionResource {
                 processor.evaluateRequiredActionTriggers();
                 Set<String> actions = actions(auth, user);
                 if (mode.equals("login")) {
+                    // A security key registered as a second factor belongs to
+                    // the realm's browser flow, which can challenge for it.
+                    if (user.credentialManager().isConfiguredFor("webauthn")) {
+                        return reply(409, Map.of("error", "not_ready", "subject", user.getId()));
+                    }
+                    // Finish an admin-issued temporary password in the app
+                    // before handing any remaining actions to Keycloak. The
+                    // setup request clears only UPDATE_PASSWORD and creates
+                    // no session, so other requirements still block sign-in.
+                    if (actions.contains("UPDATE_PASSWORD")) throw failure(409, "account_setup_required");
                     if (actions.equals(Set.of("VERIFY_PROFILE")) || actions.equals(Set.of("UPDATE_PROFILE"))) throw failure(409, "profile_setup_required");
-                    if (!actions.isEmpty()) throw failure(409, actions.equals(Set.of("UPDATE_PASSWORD")) ? "account_setup_required" : "not_ready");
+                    if (!actions.isEmpty()) return reply(409, Map.of("error", "not_ready", "subject", user.getId()));
                     int now = Time.currentTime();
                     auth.setUserSessionNote(AuthenticationManager.AUTH_TIME, String.valueOf(now));
                     AuthenticationManager.logSuccess(session, auth);
@@ -226,7 +246,7 @@ public final class InteractionResource {
                     profileEvent.success();
                     return reply(200, Map.of("ok", true, "subject", user.getId()));
                 }
-                if ((mode.equals("setup") && !actions.equals(Set.of("UPDATE_PASSWORD"))) ||
+                if ((mode.equals("setup") && !actions.contains("UPDATE_PASSWORD")) ||
                     (mode.equals("change") && !actions.isEmpty())) throw failure(401, "credentials");
                 EventBuilder credentialEvent = event(EventType.UPDATE_CREDENTIAL).client(client).user(user)
                     .detail(Details.CREDENTIAL_TYPE, "password");
@@ -252,6 +272,20 @@ public final class InteractionResource {
             } finally {
                 if (!retain) session.authenticationSessions().removeRootAuthenticationSession(realm, root);
             }
+        });
+    }
+
+    @POST @Path("required-actions") @Consumes(MediaType.APPLICATION_JSON)
+    public Response requiredActions(InputStream input) {
+        return boundary(() -> {
+            client(true);
+            JsonNode body = body(input, Set.of("subject"));
+            UserModel user = session.users().getUserById(realm, text(body, "subject", 128, true));
+            eligibleUser(user);
+            // Keycloak's code flow completes enabled actions. A disabled or
+            // unknown action can still remain on the account after that flow.
+            if (user.getRequiredActionsStream().findAny().isPresent()) throw failure(409, "not_ready");
+            return reply(200, Map.of("ok", true));
         });
     }
 

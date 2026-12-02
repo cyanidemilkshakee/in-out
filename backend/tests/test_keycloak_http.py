@@ -19,6 +19,19 @@ class KeycloakHttpTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await keycloak_http.close_keycloak_admin_client()
 
+    async def test_email_change_requires_a_configured_verification_sender(self):
+        for settings in ({}, {"host": "smtp.fixture", "from": " "},
+                         {"host": "smtp.fixture", "from": "accounts@example.invalid"}):
+            with patch.object(keycloak_admin, "_request", new=AsyncMock(
+                    return_value=httpx.Response(200, json={"smtpServer": settings}))) as request:
+                if settings.get("from", "").strip():
+                    await keycloak_admin._require_verification_email_sender("test-admin")
+                else:
+                    with self.assertRaises(HTTPException) as missing_sender:
+                        await keycloak_admin._require_verification_email_sender("test-admin")
+                    self.assertEqual(missing_sender.exception.status_code, 503)
+                request.assert_awaited_once_with("test-admin", "GET", "")
+
     async def test_concurrent_requests_share_bounded_pool_and_shutdown_recreates_it(self):
         first = Mock(is_closed=False, aclose=AsyncMock())
         second = Mock(is_closed=False, aclose=AsyncMock())

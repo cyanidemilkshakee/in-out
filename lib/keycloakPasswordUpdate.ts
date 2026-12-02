@@ -2,7 +2,7 @@ import { keycloakInteractionRequest, validInteractionSubject, type KeycloakInter
 import { PASSWORD_MIN_LENGTH, PASSWORD_MAX_LENGTH } from "./passwordLimits"
 
 export type PasswordUpdateFailureCode = "invalid_request" | "credentials" | "not_ready" | "state_changed" |
-  "password_policy" | "service_unavailable" | "update_unconfirmed"
+  "password_policy" | "service_unavailable" | "update_unconfirmed" | "session_revocation_failed"
 
 export class PasswordUpdateError extends Error {
   constructor(readonly code: PasswordUpdateFailureCode, readonly status: number, message: string) { super(message) }

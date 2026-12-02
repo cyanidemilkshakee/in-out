@@ -1,7 +1,7 @@
 import { boundedIdentityResponse, type KeycloakTokenConfig } from "./keycloakTokenValidation"
 
 export type KeycloakInteractionConfig = KeycloakTokenConfig & { clientSecret: string }
-export type InteractionAction = "prepare" | "verify" | "token"
+export type InteractionAction = "prepare" | "verify" | "token" | "required-actions" | "zoho-status"
 export const INTERACTION_PROTOCOL = "inout-app-interactions-v1"
 
 /** This is a version-pinned custom provider protocol. There is deliberately no
@@ -31,6 +31,20 @@ export async function keycloakInteractionRequest(
 
 export function validInteractionSubject(value: unknown): value is string {
   return typeof value === "string" && value.length >= 1 && value.length <= 128 && !/[\u0000-\u001f\u007f]/.test(value)
+}
+
+export async function isKeycloakZohoConfigured(): Promise<boolean> {
+  const issuer = process.env.KEYCLOAK_ISSUER_PUBLIC || process.env.KEYCLOAK_ISSUER
+  const clientId = process.env.KEYCLOAK_CLIENT_ID
+  const clientSecret = process.env.KEYCLOAK_CLIENT_SECRET
+  if (!issuer || !clientId || !clientSecret) throw new Error("Company sign-in is unavailable.")
+  const response = await keycloakInteractionRequest({
+    issuer, jwksIssuer: process.env.KEYCLOAK_JWKS_BASE, clientId, clientSecret,
+  }, "zoho-status", {})
+  if (!response.ok) throw new Error("Company sign-in is unavailable.")
+  const { configured } = await response.json()
+  if (typeof configured !== "boolean") throw new Error("Company sign-in is unavailable.")
+  return configured
 }
 
 export function interactionVerifier(): string {

@@ -8,7 +8,7 @@ const SELF_SERVICE_ROLES = ["manage-account", "view-profile"];
 const APPLICATION_ROLES = ["zone-admin", "operator"];
 const ACCOUNT_ADMIN_CLIENT_ID = "inout-user-admin";
 const ACCOUNT_ADMIN_ROLES = ["manage-users", "query-users", "view-users", "view-realm"];
-const PASSWORD_ACTION_PROVIDERS = ["setup", "change"];
+const ADDITIONAL_OIDC_PROVIDERS = ["keycloak-password-setup", "keycloak-password-change", "keycloak-required-actions"];
 export const INTERACTION_PROTOCOL = "inout-app-interactions-v1";
 export const INTERACTION_EXTENSION_VERSION = 1;
 export const INTERACTION_KEYCLOAK_VERSION = "26.8.2";
@@ -98,11 +98,11 @@ export async function connectLocalKeycloak() {
   return { base, adminBase, api: createRealmApi("inout") };
 }
 
-function requiredPasswordActionRedirectUris(client) {
+function additionalOidcRedirectUris(client) {
   const standardCallbackUris = (Array.isArray(client?.redirectUris) ? client.redirectUris : [])
     .filter((uri) => typeof uri === "string" && uri.endsWith("/api/auth/callback/keycloak"));
-  return [...new Set(standardCallbackUris.flatMap((uri) => PASSWORD_ACTION_PROVIDERS.map((action) =>
-    uri.replace(/\/api\/auth\/callback\/keycloak$/, `/api/auth/callback/keycloak-password-${action}`))))];
+  return [...new Set(standardCallbackUris.flatMap((uri) => ADDITIONAL_OIDC_PROVIDERS.map((provider) =>
+    uri.replace(/\/api\/auth\/callback\/keycloak$/, `/api/auth/callback/${provider}`))))];
 }
 
 function applicationBaseUrl() {
@@ -117,14 +117,14 @@ function applicationBaseUrl() {
 
 export function applicationSignInReady(client) {
   const appUrl = applicationBaseUrl();
-  const passwordActionRedirectUris = requiredPasswordActionRedirectUris(client);
+  const additionalRedirectUris = additionalOidcRedirectUris(client);
   return client?.enabled === true && client.publicClient === false && client.protocol === "openid-connect" &&
     client.standardFlowEnabled === true && client.directAccessGrantsEnabled === false &&
     client.implicitFlowEnabled === false && client.serviceAccountsEnabled === false &&
     client.rootUrl === appUrl && client.baseUrl === appUrl &&
     client.attributes?.["pkce.code.challenge.method"] === "S256" &&
     client.attributes?.["inout.app-interactions.enabled"] === "true" &&
-    passwordActionRedirectUris.every((uri) => client.redirectUris.includes(uri)) &&
+    additionalRedirectUris.every((uri) => client.redirectUris.includes(uri)) &&
     client.attributes?.login_theme === "inout-app-errors";
 }
 
@@ -197,9 +197,8 @@ export async function configureApplicationSignIn(api, { apply = false, log = con
     log("inout-frontend: app-interaction readiness must be verified before configuration");
     return false;
   }
-  const passwordActionRedirectUris = requiredPasswordActionRedirectUris(client);
-  const missingPasswordActionRedirectUris = passwordActionRedirectUris.filter((uri) => !(client.redirectUris || []).includes(uri));
-  const redirectUris = [...(client.redirectUris || []), ...missingPasswordActionRedirectUris];
+  const missingRedirectUris = additionalOidcRedirectUris(client).filter((uri) => !(client.redirectUris || []).includes(uri));
+  const redirectUris = [...(client.redirectUris || []), ...missingRedirectUris];
   const realm = await (await api("")).json();
   const realmNeedsRepair = realm.loginTheme === "inout";
   if (applicationSignInReady(client) && !realmNeedsRepair) {
@@ -219,7 +218,7 @@ export async function configureApplicationSignIn(api, { apply = false, log = con
       implicitFlowEnabled: false,
       directAccessGrantsEnabled: false,
       serviceAccountsEnabled: false,
-      ...(missingPasswordActionRedirectUris.length ? { redirectUris } : {}),
+      ...(missingRedirectUris.length ? { redirectUris } : {}),
       attributes: { ...client.attributes, login_theme: "inout-app-errors", "pkce.code.challenge.method": "S256",
         "inout.app-interactions.enabled": "true" },
     } });
@@ -541,7 +540,7 @@ function configuredApplicationUrl() {
 export function requiredApplicationClientUrls(origin) {
   const base = origin.replace(/\/$/, "");
   return {
-    redirectUris: [`${base}/api/auth/callback/keycloak`, `${base}/api/auth/callback/keycloak-password-setup`, `${base}/api/auth/callback/keycloak-password-change`],
+    redirectUris: ["keycloak", ...ADDITIONAL_OIDC_PROVIDERS].map(provider => `${base}/api/auth/callback/${provider}`),
     webOrigins: [base],
     postLogoutRedirectUris: [`${base}/login`, `${base}/logout/complete`],
   };
@@ -1131,6 +1130,8 @@ export async function prepareKeycloak() {
   requireReady(await configureInteractions(api, { apply: true, providerReady }), "Application sign-in apply");
   console.log("\n> Check application sign-in settings");
   requireReady(await configureInteractions(api, { providerReady }), "Application sign-in check");
+  console.log("\n> Configure WebAuthn second factor");
+  requireReady(await configureWebAuthnBrowser(api, { apply: true }), "WebAuthn setup");
   console.log("\n> Apply password policy");
   requireReady(await configurePasswordPolicy(api, { apply: true }), "Password policy apply");
   console.log("\n> Check password policy");
@@ -1179,9 +1180,56 @@ async function main() {
     case "password-updates": ready = await configurePasswordUpdates(api, { apply, clientSecret: process.env.KEYCLOAK_PASSWORD_UPDATE_CLIENT_SECRET }); break;
     case "public-urls": ready = await configurePublicApplicationUrls(api, { apply }); break;
     case "recovery": ready = await configureKeycloakRecovery(api, { apply }); break;
+    case "webauthn": ready = await configureWebAuthnBrowser(api, { apply }); break;
     default: throw new Error(`Unknown Keycloak action: ${action}`);
   }
   if (!ready) process.exitCode = 1;
+}
+
+export async function configureWebAuthnBrowser(api, { apply = false, log = console.log } = {}) {
+  const matches = (await (await api("/clients?clientId=inout-frontend")).json())
+    .filter(client => client.clientId === "inout-frontend");
+  if (matches.length !== 1 || !matches[0].id) throw new Error("Exactly one inout-frontend client is required");
+  const client = await (await api(`/clients/${encodeURIComponent(matches[0].id)}`)).json();
+  const override = client.authenticationFlowBindingOverrides?.browser;
+  const alias = override
+    ? (await (await api(`/authentication/flows/${encodeURIComponent(override)}`)).json()).alias
+    : (await (await api("")).json()).browserFlow;
+  if (!alias) throw new Error("Could not identify the InOut browser authentication flow");
+  const path = `/authentication/flows/${encodeURIComponent(alias)}/executions`;
+  async function webauthnExecution() {
+    const executions = await (await api(path)).json();
+    const candidates = executions.filter(execution => execution.providerId === "webauthn-authenticator");
+    if (candidates.length !== 1 || !candidates[0].id) {
+      throw new Error("The active InOut browser flow must contain one WebAuthn Authenticator execution");
+    }
+    const execution = candidates[0];
+    let level = execution.level;
+    for (let index = executions.indexOf(execution) - 1; index >= 0 && level > 0; index--) {
+      const parent = executions[index];
+      if (parent.level >= level) continue;
+      if (parent.requirement === "DISABLED") {
+        throw new Error("WebAuthn is inside a disabled browser authentication subflow");
+      }
+      level = parent.level;
+    }
+    return execution;
+  }
+  let execution = await webauthnExecution();
+  if (!["ALTERNATIVE", "REQUIRED"].includes(execution.requirement)) {
+    if (!apply) {
+      log("WebAuthn second factor needs configuration (run with --apply)");
+      return false;
+    }
+    if (execution.requirement !== "DISABLED" || !execution.requirementChoices?.includes("ALTERNATIVE")) {
+      throw new Error("The WebAuthn Authenticator execution cannot be enabled as an alternative in this browser flow");
+    }
+    await api(path, { method: "PUT", body: { id: execution.id, requirement: "ALTERNATIVE" } });
+    execution = await webauthnExecution();
+    if (execution.requirement !== "ALTERNATIVE") throw new Error("Keycloak did not enable WebAuthn in the active browser flow");
+  }
+  log("WebAuthn second factor is enabled in the InOut browser flow");
+  return true;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

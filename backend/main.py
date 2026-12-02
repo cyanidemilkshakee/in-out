@@ -111,6 +111,12 @@ app.include_router(password_updates.router)
 app.include_router(offline_reconciliation.router)
 
 
+@app.get("/v1/auth/session", include_in_schema=False)
+async def validate_app_session(claims: dict = Depends(verify_authenticated_request)) -> dict:
+    """Confirm this app session's bearer token has not been revoked."""
+    return {"subject": claims["sub"]}
+
+
 @app.post("/internal/gateway/identity", include_in_schema=False)
 async def gateway_rate_identity(request: Request) -> dict:
     """Private callback used before Kong's authenticated account rate limit."""

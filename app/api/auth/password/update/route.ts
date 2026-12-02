@@ -37,25 +37,47 @@ async function withUserLock<T>(subject: string, operation: () => Promise<T>): Pr
   if (!base || !secret || secret.length < 32) throw new LeaseError(503);
   const signingSecret = secret;
   const leaseId = randomUUID();
-  async function lease(action: "acquire" | "release") {
+  async function lease(action: "acquire" | "release" | "invalidate") {
     const body = JSON.stringify({ subject, leaseId, action });
     const timestamp = String(Math.floor(Date.now() / 1000));
     const signature = createHmac("sha256", signingSecret).update(`inout:password-update-lease:v1\n${timestamp}\n${body}`).digest("hex");
     const response = await fetch(`${base}/internal/password-updates/lease`, {
-      method: "POST", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(5_000),
+      method: "POST", cache: "no-store", redirect: "error",
+      signal: AbortSignal.timeout(action === "invalidate" ? 25_000 : 5_000),
       headers: { "Content-Type": "application/json", "X-Inout-Password-Lease-Time": timestamp,
         "X-Inout-Password-Lease-Signature": signature }, body,
     });
-    if (!response.ok) throw new LeaseError(response.status === 409 ? 409 : 503);
+    if (!response.ok) {
+      if (action === "invalidate") throw new PasswordUpdateError("session_revocation_failed", 503,
+        "Password changed, but the user's active sessions could not be terminated. Contact an administrator.");
+      throw new LeaseError(response.status === 409 ? 409 : 503);
+    }
     void response.body?.cancel().catch(() => {});
   }
   try { await lease("acquire"); } catch (error) { throw error instanceof LeaseError ? error : new LeaseError(503); }
   let retain = false;
-  try { return await operation(); }
+  try {
+    const result = await operation();
+    try { await lease("invalidate"); }
+    catch {
+      throw new PasswordUpdateError("session_revocation_failed", 503,
+        "Password changed, but the user's active sessions could not be terminated. Contact an administrator.");
+    }
+    return result;
+  }
   catch (error) {
     // A reset may have committed after a response was lost. Retain the short
-    // lease so an immediate retry cannot race that unconfirmed provider write.
+    // lease, and still revoke sessions, so neither a retry nor an old session
+    // can race an unconfirmed provider write.
     retain = error instanceof PasswordUpdateError && error.code === "update_unconfirmed";
+    if (retain) {
+      try { await lease("invalidate"); }
+      catch {
+        const detail = error instanceof Error ? error.message : "The password update could not be confirmed.";
+        throw new PasswordUpdateError("update_unconfirmed", 503,
+          detail + " Active sessions could not be confirmed as ended; contact an administrator.");
+      }
+    }
     throw error;
   } finally {
     if (!retain) {
@@ -96,10 +118,9 @@ async function updatePassword(request: NextRequest) {
   if (request.cookies.has(USER_MANAGEMENT_STEP_UP_COOKIE)) {
     return json({ error: "Finish or cancel administrator re-authentication before updating a password." }, 409);
   }
-  if (input.mode === "setup" && request.cookies.getAll().some(({ name }) =>
-    /^(?:__Secure-)?authjs\.session-token(?:\.\d+)?$/.test(name))) {
-    return json({ error: "Sign out before completing another account's temporary-password setup." }, 409);
-  }
+  // Setup authenticates the target with its temporary password below. Do not
+  // block it just because this browser also has an app session for an admin
+  // or another account; the user-scoped lock revokes only the target's sessions.
   if (input.mode === "change" && (!session?.subject || !session.access_token || session.error)) {
     return json({ error: "Sign in before changing your password." }, 401);
   }

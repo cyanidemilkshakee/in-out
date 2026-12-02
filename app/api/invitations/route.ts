@@ -5,6 +5,7 @@ import { readJsonBody, RequestBodyError } from "../../../lib/requestJson";
 import { requireObject } from "../data/bff";
 import { isActiveUserManagementStepUp, USER_MANAGEMENT_STEP_UP_LOCK_COOKIE } from "../../../lib/userManagementStepUp";
 import { hasAdminAccess } from "../../../lib/applicationRoles";
+import { isKeycloakZohoConfigured } from "../../../lib/keycloakInteractions";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -16,6 +17,12 @@ function errorResponse(error: unknown) {
     status,
     headers: error instanceof PythonApiError && error.retryAfter ? { "Retry-After": error.retryAfter } : undefined,
   });
+}
+
+async function invitationAvailable() {
+  const delivery = await callPythonApi("/v1/invitations/status", "GET");
+  if (typeof delivery?.configured !== "boolean") throw new Error("Invitation setup could not be checked.");
+  return delivery.configured && await isKeycloakZohoConfigured();
 }
 
 async function adminInvitationRequest(request: NextRequest) {
@@ -30,6 +37,11 @@ async function adminInvitationRequest(request: NextRequest) {
     }
 
     if (request.method === "GET") {
+      if (request.nextUrl.searchParams.get("status") === "1") {
+        return NextResponse.json({ configured: await invitationAvailable() }, {
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
       const search = request.nextUrl.searchParams.get("search") ?? "";
       const first = request.nextUrl.searchParams.get("first") ?? "0";
       const max = request.nextUrl.searchParams.get("max") ?? "50";
@@ -40,6 +52,9 @@ async function adminInvitationRequest(request: NextRequest) {
     }
 
     const body = requireObject(await readJsonBody(request), "Invitation command");
+    if ((body.action === "create" || body.action === "resend") && !await invitationAvailable()) {
+      return NextResponse.json({ error: "Zoho invitations are optional and are not set up here. You can create an account with a password." }, { status: 503 });
+    }
     if (body.action === "create") {
       const { action: _action, ...invite } = body;
       return NextResponse.json({ data: await callPythonApi("/v1/invitations", "POST", invite) }, { status: 201 });

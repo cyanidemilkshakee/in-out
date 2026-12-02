@@ -4,6 +4,11 @@ import { handlers } from "../../../../auth";
 import { isSuccessfulUserManagementCallback, USER_MANAGEMENT_STEP_UP_COOKIE, USER_MANAGEMENT_STEP_UP_LOCK_COOKIE, verifyStepUpIntent } from "../../../../lib/userManagementStepUp";
 import { AuthRequestError, prepareAuthRequest, publicAuthSession, safeAuthResponseUrl } from "../../../../lib/authRequestBoundary";
 import { issuedAuthSession, isCompletedAdminStepUpToken } from "../../../../lib/authCallbackSession";
+import { ACCOUNT_CONTINUATION_COOKIE, ACCOUNT_CONTINUATION_PROVIDER, readAccountContinuation } from "../../../../lib/keycloakAccountContinuation";
+import { isKeycloakZohoConfigured } from "../../../../lib/keycloakInteractions";
+
+const continuationStart = `/api/auth/signin/${ACCOUNT_CONTINUATION_PROVIDER}`;
+const continuationCallback = `/api/auth/callback/${ACCOUNT_CONTINUATION_PROVIDER}`;
 
 const appAuthErrorCodes = new Set([
   "AccessDenied", "AccountNotLinked", "AdapterError", "CallbackRouteError", "Configuration", "CredentialsSignin",
@@ -24,6 +29,15 @@ function secureCookie(request: NextRequest) {
     return new URL(process.env.AUTH_URL || process.env.NEXTAUTH_URL || request.url).protocol === "https:";
   } catch {
     return request.nextUrl.protocol === "https:";
+  }
+}
+
+function stripSessionCookies(headers: Headers) {
+  const cookies = headers.getSetCookie();
+  headers.delete("set-cookie");
+  for (const cookie of cookies) {
+    const name = cookie.slice(0, cookie.indexOf("="));
+    if (!/^(?:__Secure-)?authjs\.session-token(?:\.\d+)?$/.test(name)) headers.append("set-cookie", cookie);
   }
 }
 
@@ -48,7 +62,7 @@ function localRedirect(request: NextRequest, path: string, origin: string) {
 }
 
 async function recordBrowserSso(request: NextRequest, response: Response) {
-  if (!["/api/auth/callback/keycloak", "/api/auth/callback/keycloak-password-setup", "/api/auth/callback/keycloak-password-change"].includes(request.nextUrl.pathname) || response.status < 200 || response.status >= 400) return response;
+  if (!["/api/auth/callback/keycloak", "/api/auth/callback/keycloak-password-setup", "/api/auth/callback/keycloak-password-change", continuationCallback].includes(request.nextUrl.pathname) || response.status < 200 || response.status >= 400) return response;
   const secret = process.env.AUTH_SECRET;
   if (!secret) return response;
   try {
@@ -70,8 +84,7 @@ async function recordBrowserSso(request: NextRequest, response: Response) {
 
 async function preserveSessionForPasswordChange(request: NextRequest, response: Response, origin: string) {
   if (request.nextUrl.pathname !== "/api/auth/callback/keycloak-password-change" || response.status < 200 || response.status >= 400) return response;
-  const cookies = response.headers.getSetCookie();
-  const issued = issuedAuthSession(cookies, secureCookie(request));
+  const issued = issuedAuthSession(response.headers.getSetCookie(), secureCookie(request));
   const actionStatus = request.nextUrl.searchParams.get("kc_action_status");
   if (!issued && actionStatus !== "cancelled" && actionStatus !== "success") return response;
 
@@ -99,12 +112,7 @@ async function preserveSessionForPasswordChange(request: NextRequest, response: 
   // Keep the existing account's encrypted session cookie. Auth.js has already
   // validated OAuth state and cleared the one-time callback cookies.
   const headers = new Headers(response.headers);
-  headers.delete("set-cookie");
-  for (const cookie of cookies) {
-    const name = cookie.slice(0, cookie.indexOf("="));
-    if (/^(?:__Secure-)?authjs\.session-token(?:\.\d+)?$/.test(name)) continue;
-    headers.append("set-cookie", cookie);
-  }
+  stripSessionCookies(headers);
   const destination = reason === "session_expired"
     ? "/login?from=%2Faccount&error=password_change_signin_required"
     : `/account?passwordChange=${reason === "cancelled" ? "cancelled" : reason === "identity_mismatch" ? "identity_mismatch" : "unconfirmed"}`;
@@ -124,13 +132,7 @@ async function requireSuccessfulPasswordSetup(request: NextRequest, response: Re
   // temporary password action completed. Keep Auth.js's callback-cookie
   // cleanup, but discard any session cookie minted from an incomplete action.
   const headers = new Headers(response.headers);
-  const cookies = response.headers.getSetCookie();
-  headers.delete("set-cookie");
-  for (const cookie of cookies) {
-    const name = cookie.slice(0, cookie.indexOf("="));
-    if (/^(?:__Secure-)?authjs\.session-token(?:\.\d+)?$/.test(name)) continue;
-    headers.append("set-cookie", cookie);
-  }
+  stripSessionCookies(headers);
   const error = actionStatus === "cancelled" ? "password_setup_cancelled" : "password_setup_unconfirmed";
   headers.set("Location", new URL(`/login?error=${error}`, origin).href);
   headers.set("Cache-Control", "no-store, max-age=0");
@@ -138,8 +140,38 @@ async function requireSuccessfulPasswordSetup(request: NextRequest, response: Re
   return new Response(null, { status: 303, headers });
 }
 
+function continuationFailurePath(request: NextRequest) {
+  const retry = "/login?error=required_actions_incomplete";
+  return request.cookies.has(USER_MANAGEMENT_STEP_UP_COOKIE) || request.cookies.has(USER_MANAGEMENT_STEP_UP_LOCK_COOKIE)
+    ? `${retry}&stepUp=1&from=%2Fadmin%2Fusers` : retry;
+}
+
+async function continuationAllowed(request: NextRequest) {
+  const continuation = await readAccountContinuation(request.cookies.get(ACCOUNT_CONTINUATION_COOKIE)?.value, process.env.AUTH_SECRET);
+  if (!continuation) return false;
+  const current = await requestSessionToken(request);
+  if (request.cookies.has(USER_MANAGEMENT_STEP_UP_COOKIE) || request.cookies.has(USER_MANAGEMENT_STEP_UP_LOCK_COOKIE)) {
+    const intent = await verifyStepUpIntent(request.cookies.get(USER_MANAGEMENT_STEP_UP_COOKIE)?.value, process.env.AUTH_SECRET!);
+    return current?.sub === continuation.subject && intent?.subject === continuation.subject;
+  }
+  return !current || !!current.error;
+}
+
+function finishAccountContinuation(request: NextRequest, response: Response, origin: string, allowed: boolean) {
+  const secure = secureCookie(request);
+  const completed = allowed && response.status >= 200 && response.status < 400 &&
+    !!issuedAuthSession(response.headers.getSetCookie(), secure);
+  const headers = responseHeaders(response);
+  if (!completed) {
+    stripSessionCookies(headers);
+    headers.set("Location", new URL(continuationFailurePath(request), origin).href);
+  }
+  headers.append("Set-Cookie", `${ACCOUNT_CONTINUATION_COOKIE}=; Path=/api/auth; Max-Age=0; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`);
+  return new Response(null, { status: completed ? response.status : 303, headers });
+}
+
 async function clearStepUpAfterSignIn(request: NextRequest, response: Response) {
-  const callbackPaths = ["/api/auth/callback/keycloak", "/api/auth/callback/credentials"];
+  const callbackPaths = ["/api/auth/callback/keycloak", "/api/auth/callback/credentials", continuationCallback];
   if (
     !callbackPaths.includes(request.nextUrl.pathname) ||
     !request.cookies.has(USER_MANAGEMENT_STEP_UP_COOKIE) ||
@@ -210,13 +242,7 @@ async function publicResponse(request: NextRequest, response: Response, origin: 
     }
     if (request.nextUrl.pathname === "/api/auth/callback/keycloak-password-setup") {
       const headers = responseHeaders(response);
-      const cookies = response.headers.getSetCookie();
-      headers.delete("set-cookie");
-      for (const cookie of cookies) {
-        const name = cookie.slice(0, cookie.indexOf("="));
-        if (/^(?:__Secure-)?authjs\.session-token(?:\.\d+)?$/.test(name)) continue;
-        headers.append("set-cookie", cookie);
-      }
+      stripSessionCookies(headers);
       headers.set("Location", new URL("/login?error=password_setup_unconfirmed", origin).href);
       return new Response(null, { status: 303, headers });
     }
@@ -228,7 +254,7 @@ async function publicResponse(request: NextRequest, response: Response, origin: 
     return publicJson(publicAuthSession(await response.json()), response);
   }
   const providerIssuer = process.env.KEYCLOAK_ISSUER_PUBLIC || process.env.KEYCLOAK_ISSUER;
-  const authorizationUrl = ["/api/auth/signin/keycloak", "/api/auth/signin/keycloak-password-setup", "/api/auth/signin/keycloak-password-change"].includes(request.nextUrl.pathname) && providerIssuer
+  const authorizationUrl = ["/api/auth/signin/keycloak", "/api/auth/signin/keycloak-password-setup", "/api/auth/signin/keycloak-password-change", continuationStart].includes(request.nextUrl.pathname) && providerIssuer
     ? `${providerIssuer.replace(/\/$/, "")}/protocol/openid-connect/auth`
     : undefined;
   const location = response.headers.get("location");
@@ -252,6 +278,10 @@ async function handleAuth(request: NextRequest, method: "GET" | "POST") {
   try {
     const boundary = await prepareAuthRequest(request, process.env.AUTH_URL || process.env.NEXTAUTH_URL);
     const path = request.nextUrl.pathname;
+    const normalizedPath = "/" + path.split("/").filter(Boolean).join("/");
+    if ((normalizedPath === continuationStart || normalizedPath === continuationCallback) && path !== normalizedPath) {
+      throw new AuthRequestError("Authentication path is invalid.", 400);
+    }
     if (method === "GET" && path === "/api/auth/signin/keycloak-password-setup") {
       return localRedirect(request, "/login?error=password_setup_use_login", boundary.origin);
     }
@@ -260,6 +290,18 @@ async function handleAuth(request: NextRequest, method: "GET" | "POST") {
     }
     if (method === "GET" && path === "/api/auth/signin/keycloak") {
       return localRedirect(request, "/login?error=signin_use_login", boundary.origin);
+    }
+    if (method === "POST" && path === "/api/auth/signin/keycloak") {
+      const configured = await isKeycloakZohoConfigured().catch(() => null);
+      if (configured === null) return localRedirect(request, "/login?error=OAuthSignin", boundary.origin);
+      if (!configured) return localRedirect(request, "/login/zoho-not-configured", boundary.origin);
+    }
+    if (path === continuationStart && (method !== "POST" || !(await continuationAllowed(request)))) {
+      return localRedirect(request, continuationFailurePath(request), boundary.origin);
+    }
+    const finishingContinuation = path === continuationCallback;
+    if (finishingContinuation && (method !== "GET" || !(await continuationAllowed(request)))) {
+      return finishAccountContinuation(request, new Response(null), boundary.origin, false);
     }
     if (request.nextUrl.pathname === "/api/auth/signin/keycloak-password-setup") {
       const hasAppSession = request.cookies.getAll().some(({ name }) =>
@@ -277,7 +319,9 @@ async function handleAuth(request: NextRequest, method: "GET" | "POST") {
       method, headers: request.headers, body: boundary.body, signal: request.signal,
     });
     const authResponse = await publicResponse(boundedRequest, await handlers[method](boundedRequest), boundary.origin);
-    const setupSafeResponse = await requireSuccessfulPasswordSetup(boundedRequest, authResponse, boundary.origin);
+    const setupSafeResponse = finishingContinuation
+      ? finishAccountContinuation(boundedRequest, authResponse, boundary.origin, true)
+      : await requireSuccessfulPasswordSetup(boundedRequest, authResponse, boundary.origin);
     const withBrowserSso = await recordBrowserSso(boundedRequest, setupSafeResponse);
     const accountSafeResponse = await preserveSessionForPasswordChange(boundedRequest, withBrowserSso, boundary.origin);
     return clearStepUpAfterSignIn(boundedRequest, accountSafeResponse);

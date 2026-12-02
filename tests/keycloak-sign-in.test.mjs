@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { applicationSignInReady, configureApplicationSignIn as configureSignIn } from "../scripts/setup-keycloak.mjs";
+import { applicationSignInReady, configureApplicationSignIn as configureSignIn, configureWebAuthnBrowser } from "../scripts/setup-keycloak.mjs";
 
 const configureApplicationSignIn = (api, options = {}) => configureSignIn(api, { providerReady: async () => true, ...options });
 
@@ -135,4 +135,34 @@ test("repair does not replace an unrelated administrator-managed fallback theme"
   await configureApplicationSignIn(state.api, { apply: true, log: state.log });
   assert.equal(state.realm.loginTheme, "another-provider-theme");
   assert.equal(state.writes.length, 1);
+});
+
+test("WebAuthn setup changes only the selected browser flow's security-key execution", async () => {
+  const browserPath = "/authentication/flows/InOut%20browser/executions";
+  const executions = [
+    { id: "forms", requirement: "ALTERNATIVE", level: 0 },
+    { id: "mfa", requirement: "CONDITIONAL", level: 1 },
+    { id: "otp", providerId: "auth-otp-form", requirement: "ALTERNATIVE", level: 2 },
+    { id: "key", providerId: "webauthn-authenticator", requirement: "DISABLED", requirementChoices: ["ALTERNATIVE", "DISABLED"], level: 2 },
+  ];
+  const writes = [];
+  const api = async (path, options) => {
+    if (path === "/clients?clientId=inout-frontend") return Response.json([{ id: "frontend", clientId: "inout-frontend" }]);
+    if (path === "/clients/frontend") return Response.json({ authenticationFlowBindingOverrides: { browser: "flow-id" } });
+    if (path === "/authentication/flows/flow-id") return Response.json({ alias: "InOut browser" });
+    assert.equal(path, browserPath);
+    if (options) {
+      assert.equal(options.method, "PUT");
+      writes.push(options.body);
+      executions.find(item => item.id === options.body.id).requirement = options.body.requirement;
+    }
+    return Response.json(executions);
+  };
+  const silent = { log() {} };
+  assert.equal(await configureWebAuthnBrowser(api, silent), false);
+  assert.deepEqual(writes, []);
+  assert.equal(await configureWebAuthnBrowser(api, { ...silent, apply: true }), true);
+  assert.equal(await configureWebAuthnBrowser(api, { ...silent, apply: true }), true);
+  assert.deepEqual(writes, [{ id: "key", requirement: "ALTERNATIVE" }]);
+  assert.equal(executions[2].requirement, "ALTERNATIVE");
 });

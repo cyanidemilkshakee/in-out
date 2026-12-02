@@ -17,6 +17,7 @@ ADMIN = "http://admin.auth.fixture:1015"
 ISSUER = PUBLIC + "/realms/inout"
 CLIENT_SECRET = "isolated-keycloak-test-client-secret"
 CALLBACK = "http://app.fixture:1018/api/auth/callback/keycloak"
+CONTINUATION_CALLBACK = CALLBACK + "-required-actions"
 PASSWORD_ACTION_CALLBACKS = [
     CALLBACK + "-password-setup",
     CALLBACK + "-password-change",
@@ -122,14 +123,14 @@ class KeycloakCompatibilityTests(unittest.TestCase):
             response = browser.get(location)
         return response
 
-    def sign_in(self, role, client_id="inout-frontend", password_update=None, configure_otp=False):
+    def sign_in(self, role, client_id="inout-frontend", password_update=None, configure_otp=False, continue_actions=False):
         user = self.users[role]
         verifier = secrets.token_urlsafe(32)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         state = secrets.token_urlsafe(16)
         nonce = secrets.token_urlsafe(16)
         redirect = {
-            "inout-frontend": CALLBACK,
+            "inout-frontend": CONTINUATION_CALLBACK if continue_actions else CALLBACK,
             "inout-postman": "https://oauth.pstmn.io/v1/callback",
             "account-console": ISSUER + "/account/",
         }[client_id]
@@ -138,6 +139,7 @@ class KeycloakCompatibilityTests(unittest.TestCase):
                 "client_id": client_id, "redirect_uri": redirect, "response_type": "code", "scope": "openid profile email",
                 "state": state, "nonce": nonce, "code_challenge": challenge, "code_challenge_method": "S256",
                 "prompt": "login", "max_age": "0",
+                **({"kc_idp_hint": ""} if continue_actions else {}),
             })
             self.assertEqual(page.status_code, 200, "OIDC login must present the password form")
             self.assertEqual(page.headers.get("X-RateLimit-Limit-Minute"), "600")
@@ -282,7 +284,7 @@ class KeycloakCompatibilityTests(unittest.TestCase):
         clients = self.admin_request("GET", "/clients?clientId=inout-frontend")
         self.assertEqual(clients.status_code, 200)
         client = clients.json()[0]
-        self.assertEqual(client["redirectUris"], [CALLBACK, *PASSWORD_ACTION_CALLBACKS])
+        self.assertCountEqual(client["redirectUris"], [CALLBACK, *PASSWORD_ACTION_CALLBACKS, CONTINUATION_CALLBACK])
         self.assertEqual(client["webOrigins"], ["http://app.fixture:1018"])
         self.assertIs(client["standardFlowEnabled"], True)
         self.assertIs(client["directAccessGrantsEnabled"], False)
@@ -446,7 +448,7 @@ class KeycloakCompatibilityTests(unittest.TestCase):
             self.assertNotIn('id="kc-form-login"', page.text)
             self.assertNotIn("login-actions/reset-credentials", page.text)
 
-    def test_unsupported_totp_enrollment_fails_closed_on_app_login(self):
+    def test_required_totp_enrollment_completes_in_browser(self):
         username = "fixture-mfa-" + secrets.token_hex(4)
         created = self.admin_request("POST", "/users", json={"username": username, "enabled": True,
             "email": username + "@example.invalid", "firstName": "MFA", "lastName": "Fixture", "emailVerified": True,
@@ -463,22 +465,50 @@ class KeycloakCompatibilityTests(unittest.TestCase):
             self.users["mfa"] = {"id": user_id, "username": username, "password": password}
             challenge = base64.urlsafe_b64encode(hashlib.sha256(secrets.token_bytes(32)).digest()).rstrip(b"=").decode()
             proof = {"mode": "login", "username": username, "currentPassword": password, "codeChallenge": challenge}
-            incomplete = self.client.post(ADMIN + "/realms/inout/inout-auth/verify",
-                auth=httpx.BasicAuth("inout-frontend", CLIENT_SECRET), json=proof)
+            client_auth = httpx.BasicAuth("inout-frontend", CLIENT_SECRET)
+            interactions = ADMIN + "/realms/inout/inout-auth"
+            incomplete = self.client.post(interactions + "/verify", auth=client_auth, json=proof)
             self.assertEqual(incomplete.status_code, 409, "App login must not bypass mandatory OTP enrollment")
-            self.assertEqual(incomplete.json(), {"error": "not_ready"},
-                "The app must fail closed while TOTP enrollment is not supported")
-            page = self.client.get(ISSUER + "/protocol/openid-connect/auth", params={
-                "client_id": "inout-frontend", "redirect_uri": CALLBACK, "response_type": "code",
-                "scope": "openid", "state": secrets.token_urlsafe(16), "nonce": secrets.token_urlsafe(16),
-                "code_challenge": challenge, "code_challenge_method": "S256",
-            })
-            self.assertEqual(page.status_code, 200)
-            self.assertIn("Returning to InOut sign-in.", page.text)
-            self.assertNotIn('id="kc-form-login"', page.text)
+            self.assertEqual(incomplete.json(), {"error": "not_ready", "subject": user_id})
+            pending = self.client.post(interactions + "/required-actions", auth=client_auth, json={"subject": user_id})
+            self.assertEqual(pending.status_code, 409)
+            _, identity = self.sign_in("mfa", configure_otp=True, continue_actions=True)
+            self.assertEqual(identity["sub"], user_id)
+            user = self.admin_request("GET", f"/users/{user_id}").json()
+            self.assertEqual(user["requiredActions"], [])
+            ready = self.client.post(interactions + "/required-actions", auth=client_auth, json={"subject": user_id})
+            self.assertEqual(ready.json(), {"ok": True})
         finally:
             self.admin_request("DELETE", "/users/" + user_id).raise_for_status()
             self.users.pop("mfa", None)
+
+    def test_required_webauthn_actions_present_native_registration(self):
+        user = self.users["zone-admin"]
+        path = "/users/" + user["id"]
+        try:
+            for required_action in ("webauthn-register", "webauthn-register-passwordless"):
+                with self.subTest(action=required_action):
+                    self.admin_request("PUT", path, json={"requiredActions": [required_action]}).raise_for_status()
+                    with httpx.Client(timeout=20, follow_redirects=False, trust_env=False) as browser:
+                        challenge = base64.urlsafe_b64encode(hashlib.sha256(secrets.token_bytes(32)).digest()).rstrip(b"=").decode()
+                        page = browser.get(ISSUER + "/protocol/openid-connect/auth", params={
+                            "client_id": "inout-frontend", "redirect_uri": CONTINUATION_CALLBACK, "response_type": "code",
+                            "scope": "openid", "state": secrets.token_urlsafe(16), "nonce": secrets.token_urlsafe(16),
+                            "code_challenge": challenge, "code_challenge_method": "S256",
+                            "prompt": "login", "max_age": "0", "kc_idp_hint": "",
+                        })
+                        form = re.search(r'<form\b[^>]*id="kc-form-login"[^>]*>', page.text)
+                        self.assertIsNotNone(form)
+                        target = html.unescape(re.search(r'action="([^"]+)"', form[0])[1])
+                        self.assertEqual(urlparse(target).netloc, urlparse(PUBLIC).netloc)
+                        result = self.follow_provider_action(browser, browser.post(target, data={
+                            "username": user["username"], "password": user["password"], "credentialId": "",
+                        }))
+                        self.assertEqual(result.status_code, 200)
+                        self.assertIn('id="registerWebAuthn"', result.text)
+                    self.assertEqual(self.admin_request("GET", path).json()["requiredActions"], [required_action])
+        finally:
+            self.admin_request("PUT", path, json={"requiredActions": []}).raise_for_status()
 
     def test_wrong_password_is_generic_and_provider_login_returns_to_app(self):
         errors = []

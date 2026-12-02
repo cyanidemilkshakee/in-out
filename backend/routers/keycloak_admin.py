@@ -47,13 +47,25 @@ logger = logging.getLogger(__name__)
 
 class UserUpdateRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    username: str | None = Field(None, min_length=3, max_length=254)
     first_name: str | None = Field(None, alias="firstName", max_length=100)
     last_name: str | None = Field(None, alias="lastName", max_length=100)
-    email: str | None = Field(None, max_length=320)
+    email: str | None = Field(None, max_length=254)
     enabled: bool | None = None
     checkpoint_id: CheckpointId | None = Field(None, alias="checkpointId")
     roles: list[Literal["zone-admin", "operator"]] | None = None
     zone_ids: list[str] | None = Field(None, alias="zoneIds", max_length=100)
+
+    @field_validator("username")
+    @classmethod
+    def valid_username(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.casefold()
+        if (len(value) < 3 or len(value) > 254 or
+                any(ord(char) < 33 or ord(char) == 127 or char.isspace() for char in value)):
+            raise ValueError("Enter a username of 3–254 characters without spaces or control characters")
+        return value
 
     @field_validator("roles", mode="before")
     @classmethod
@@ -72,7 +84,12 @@ class UserUpdateRequest(BaseModel):
     @field_validator("email")
     @classmethod
     def valid_email(cls, value: str | None) -> str | None:
-        if value and ("@" not in value or value.startswith("@") or value.endswith("@")):
+        if value is None or value == "":
+            return value
+        value = value.casefold()
+        if (len(value) > 254 or any(ord(char) < 33 or ord(char) == 127 for char in value) or
+                value.count("@") != 1 or value.startswith("@") or value.endswith("@") or
+                "." not in value.rsplit("@", 1)[1]):
             raise ValueError("Enter a valid email address")
         return value
 
@@ -192,10 +209,11 @@ async def _admin_service_token() -> str:
 
 
 async def _request(token: str, method: str, path: str, payload: Any = None) -> httpx.Response:
+    realm_url = f"{_keycloak_base()}/admin/realms/{_realm_name()}"
     try:
         response = await get_keycloak_admin_client().request(
             method,
-            f"{_keycloak_base()}/admin/realms/{_realm_name()}/{path.lstrip('/')}",
+            f"{realm_url}/{path.lstrip('/')}" if path else realm_url,
             headers={"Authorization": f"Bearer {token}"},
             json=payload,
         )
@@ -216,6 +234,13 @@ async def _request(token: str, method: str, path: str, payload: Any = None) -> h
         status = response.status_code if response.status_code in {401, 409, 429} else 503 if response.status_code >= 500 else 400
         raise HTTPException(status_code=status, detail=detail)
     return response
+
+
+async def _require_verification_email_sender(token: str) -> None:
+    realm = (await _request(token, "GET", "")).json()
+    smtp = realm.get("smtpServer") if isinstance(realm, dict) else None
+    if not isinstance(smtp, dict) or not all(isinstance(smtp.get(key), str) and smtp[key].strip() for key in ("host", "from")):
+        raise HTTPException(503, "Configure a Keycloak email sender before changing this user's email address.")
 
 
 def _user_summary(user: dict[str, Any], roles: list[str] | None = None,
@@ -306,6 +331,8 @@ async def _replace_zone_assignments(db: AsyncSession, user_id: str, zone_ids: li
 def _profile_body(user: dict[str, Any]) -> dict[str, Any]:
     body: dict[str, Any] = {key: user.get(key, "" if key not in {"enabled", "emailVerified"} else False)
         for key in ("username", "firstName", "lastName", "email", "enabled", "emailVerified")}
+    actions = user.get("requiredActions", [])
+    body["requiredActions"] = actions if isinstance(actions, list) else []
     if isinstance(user.get("attributes"), dict):
         body["attributes"] = user["attributes"]
     return body
@@ -416,15 +443,41 @@ async def _find_exact_user(token: str, field: Literal["username", "email"], valu
     return matches[0] if matches else None
 
 
+async def _lock_identity_values(db: AsyncSession, values: list[str]) -> None:
+    for value in sorted({value.strip().casefold() for value in values if value.strip()}):
+        await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))"),
+            {"identity": "keycloak-user-create:" + value})
+
+
+async def _assert_identity_values_available(token: str, values: list[str], exclude_user_id: str | None = None) -> None:
+    normalized = sorted({value.strip().casefold() for value in values if value.strip()})
+    checks = await asyncio.gather(*(
+        _find_exact_user(token, field, value)
+        for value in normalized
+        for field in ("username", "email")
+    ))
+    if any(match is not None and match.get("id") != exclude_user_id for match in checks):
+        raise HTTPException(409, "That username or email is already used by another account")
+
+
+async def _assert_no_pending_identity_reservations(db: AsyncSession, values: list[str]) -> None:
+    normalized = sorted({value.strip().casefold() for value in values if value.strip()})
+    if not normalized:
+        return
+    pending_id = await db.scalar(select(AccountProvisioning.id).where(or_(
+        AccountProvisioning.username.in_(normalized), AccountProvisioning.email.in_(normalized))).limit(1))
+    if pending_id is not None:
+        raise HTTPException(409, "That username or email is reserved by an unfinished account creation")
+
+
 async def _reserve_account(db, payload, actor_id, zone_ids) -> str:
     username = payload.username.casefold()
     profile = {**payload.model_dump(exclude={"password"}), "username": username, "zone_ids": sorted(zone_ids)}
     digest = hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
-    for identifier in sorted({username, payload.email}):
-        await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))"),
-            {"identity": "keycloak-user-create:" + identifier})
+    await _lock_identity_values(db, [username, payload.email])
+    identifiers = sorted({username, payload.email})
     matching = (await db.scalars(select(AccountProvisioning).where(or_(
-        AccountProvisioning.username == username, AccountProvisioning.email == payload.email)))).all()
+        AccountProvisioning.username.in_(identifiers), AccountProvisioning.email.in_(identifiers))))).all()
     if matching:
         job = matching[0]
         if len(matching) != 1 or job.actor_id != actor_id or job.profile_digest != digest:
@@ -447,8 +500,10 @@ async def _prepared_provider_account(token, job, payload) -> tuple[dict[str, Any
         if not username_match or not email_match or username_match["id"] != email_match["id"]:
             raise HTTPException(409, "An account already exists with this username or email address")
         user_id = username_match["id"]
+        await _assert_identity_values_available(token, [payload.username, payload.email], user_id)
         existing = True
     else:
+        await _assert_identity_values_available(token, [payload.username, payload.email])
         creation = await _request(token, "POST", "users", {
             "username": payload.username, "firstName": payload.first_name, "lastName": payload.last_name,
             "email": payload.email, "enabled": False, "emailVerified": False,
@@ -607,14 +662,42 @@ async def _update_user(user_id: str, payload: UserUpdateRequest, token: str,
     else:
         target_zones = []
     updates = payload.model_dump(exclude_none=True)
+    current_username = current.get("username") or ""
+    current_email = current.get("email") or ""
+    requested_username = updates.get("username", current_username)
+    requested_email = updates.get("email", current_email)
+    # Avoid an email-style username retaining the old email when only the
+    # email field was changed by an API client.
+    if (requested_email.casefold() != current_email.casefold() and
+            current_username.casefold() == current_email.casefold() and
+            requested_username.casefold() == current_username.casefold()):
+        if not requested_email:
+            raise HTTPException(422, "Choose a new username before removing an email used as the username")
+        requested_username = requested_email
+    # Treat case-only submissions as unchanged and preserve the provider's
+    # stored spelling rather than turning a profile edit into an identity edit.
+    if requested_username.casefold() == current_username.casefold():
+        requested_username = current_username
+    if requested_email.casefold() == current_email.casefold():
+        requested_email = current_email
+    identity_changed = (requested_username.casefold() != current_username.casefold() or
+        requested_email.casefold() != current_email.casefold())
+    email_changed = requested_email.casefold() != current_email.casefold()
     if master_admin:
+        if email_changed and requested_email:
+            await _require_verification_email_sender(token)
+        required_actions = current.get("requiredActions", [])
+        required_actions = list(required_actions) if isinstance(required_actions, list) else []
+        if email_changed and requested_email and "VERIFY_EMAIL" not in required_actions:
+            required_actions.append("VERIFY_EMAIL")
         body = {
-            "username": current.get("username", ""),
+            "username": requested_username,
             "firstName": updates.get("first_name", current.get("firstName", "")),
             "lastName": updates.get("last_name", current.get("lastName", "")),
-            "email": updates.get("email", current.get("email", "")),
+            "email": requested_email,
             "enabled": updates.get("enabled", current.get("enabled", False)),
-            "emailVerified": current.get("emailVerified", False) if updates.get("email", current.get("email", "")) == current.get("email", "") else False,
+            "emailVerified": current.get("emailVerified", False) if not email_changed else False,
+            "requiredActions": required_actions,
             "attributes": current.get("attributes", {}),
         }
     else:
@@ -626,6 +709,25 @@ async def _update_user(user_id: str, payload: UserUpdateRequest, token: str,
     profile_attempted = False
     role_mutations: list[str] = []
     try:
+        if identity_changed:
+            # Share the creation locks so a new account cannot claim an
+            # identifier while this provider update is in flight (or vice versa).
+            await _lock_identity_values(db, [current_username, current_email, requested_username, requested_email])
+
+            attributes = current.get("attributes", {})
+            marker = attributes.get("inout_provisioning_id") if isinstance(attributes, dict) else None
+            marker_ids = [marker] if isinstance(marker, str) else (
+                [value for value in marker if isinstance(value, str)] if isinstance(marker, list) else [])
+            linked_job = await db.scalar(select(AccountProvisioning.id).where(or_(
+                AccountProvisioning.user_id == user_id,
+                AccountProvisioning.id.in_(marker_ids or ["__none__"]),
+            )).limit(1))
+            if linked_job is not None:
+                raise HTTPException(409,
+                    "Finish or recover this account creation before changing its username or email")
+            await _assert_no_pending_identity_reservations(db, [requested_username, requested_email])
+            await _assert_identity_values_available(token, [requested_username, requested_email], user_id)
+
         if checkpoint_changed:
             await set_checkpoint_assignment(db, "browser:" + user_id, checkpoint, actor["sub"])
         if zones_changed:
@@ -644,12 +746,20 @@ async def _update_user(user_id: str, payload: UserUpdateRequest, token: str,
             await _replace_roles(token, user_id, requested_roles, role_mutations)
         saved = (await _request(token, "GET", f"users/{quote(user_id, safe='')}")).json()
         saved_roles = await _user_roles(token, user_id)
+        if identity_changed and (
+            not isinstance(saved, dict) or
+            str(saved.get("username", "")).casefold() != requested_username.casefold() or
+            (saved.get("email") or "").casefold() != requested_email.casefold() or
+            (email_changed and (saved.get("emailVerified") is True or
+                (requested_email and "VERIFY_EMAIL" not in (saved.get("requiredActions") or []))))
+        ):
+            raise HTTPException(502, "Keycloak did not save the requested username and email")
         if checkpoint_changed or zones_changed:
             if checkpoint_changed:
                 await enqueue_checkpoint_assignment(db, "browser:" + user_id)
             else:
                 await enqueue_changed(db)
-        if checkpoint_changed or zones_changed:
+        if checkpoint_changed or zones_changed or identity_changed:
             await db.commit()
     except Exception as error:
         recovery_failed = False
@@ -677,7 +787,12 @@ async def _update_user(user_id: str, payload: UserUpdateRequest, token: str,
                     " Session revocation is incomplete; use End sessions after service recovery.")
             raise HTTPException(503, f"Save incomplete. Recovery is required for Keycloak account {user_id}; reload its current state and inspect it in Keycloak before retrying.{protection}") from error
         raise _recovered_failure(error, "Save was rolled back; the previous account settings were restored.") from error
-    if (("enabled" in payload.model_fields_set and payload.enabled is False)
+    if identity_changed or zones_changed:
+        logout_error, cutoff_error = await _invalidate_user_sessions(token, user_id)
+        if logout_error is not None or cutoff_error is not None:
+            raise HTTPException(503,
+                "Account identity or zone access was saved, but existing sessions could not be fully invalidated. Retry session revocation after authentication service recovery.")
+    elif (("enabled" in payload.model_fields_set and payload.enabled is False)
             or payload.roles is not None):
         try:
             await revoke_principal_tokens(settings.KEYCLOAK_ISSUER, user_id)

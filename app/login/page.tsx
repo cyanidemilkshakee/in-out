@@ -18,8 +18,10 @@ export default async function LoginPage(props: {
 
   const errorMessages: Record<string, string> = {
     Configuration: "Sign-in is temporarily unavailable. Please try again later.",
+    session_ended: "Your session ended because your password or access changed. Sign in again to continue.",
     auth_failed: "Sign-in did not complete. Start again from the InOut sign-in page.",
     signin_use_login: "Start sign-in from this page using your InOut credentials.",
+    required_actions_incomplete: "Your account security steps could not be confirmed. Sign in again to continue in Keycloak.",
     password_setup_use_login: "Start temporary password setup from this page. Enter the temporary password, then choose Change temporary password.",
     password_setup_signout_required: "An account is already signed in here. Sign out first to protect that session. Then enter the temporary account's credentials and choose Change temporary password.",
     password_setup_cancelled: "Password setup was canceled in Keycloak. No app session was created. Sign in again and complete the password change.",

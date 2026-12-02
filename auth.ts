@@ -10,6 +10,9 @@ import { safeAuthRedirect } from "./lib/authRequestBoundary"
 import { boundedIdentityResponse, verifyKeycloakToken, verifyKeycloakTokenPair } from "./lib/keycloakTokenValidation"
 import { authenticateKeycloakCredentials, KeycloakCredentialsError, type VerifiedCredentials } from "./lib/keycloakCredentials"
 import { hasAdminAccess, hasMasterAdminAccess } from "./lib/applicationRoles"
+import { keycloakInteractionRequest } from "./lib/keycloakInteractions"
+import { ACCOUNT_CONTINUATION_COOKIE, ACCOUNT_CONTINUATION_MAX_AGE, ACCOUNT_CONTINUATION_PROVIDER,
+  createAccountContinuation, readAccountContinuation } from "./lib/keycloakAccountContinuation"
 
 const keycloakConfigured = !!process.env.KEYCLOAK_CLIENT_ID &&
   !!process.env.KEYCLOAK_CLIENT_SECRET && !!process.env.KEYCLOAK_ISSUER
@@ -29,6 +32,28 @@ async function clearAdminOfflineStatus(accessToken: unknown, clearBefore: string
     })
   } catch {
     // Availability must never block a valid Keycloak sign-in.
+  }
+}
+
+type AppSessionValidation = "active" | "revoked" | "unavailable"
+
+async function validateAppSession(accessToken: string, subject: string): Promise<AppSessionValidation> {
+  const apiUrl = (process.env.PYTHON_API_URL ?? "http://127.0.0.1:1002").replace(/\/$/, "")
+  try {
+    const response = await fetch(`${apiUrl}/v1/auth/session`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    })
+    if (response.status === 401) return "revoked"
+    if (!response.ok) return "unavailable"
+    const payload: unknown = await response.json()
+    return payload && typeof payload === "object" && "subject" in payload && payload.subject === subject
+      ? "active" : "revoked"
+  } catch {
+    return "unavailable"
   }
 }
 
@@ -52,7 +77,7 @@ async function completedUserManagementStepUp(authTime: number | undefined, subje
   return window ? { ...window, intentId: intent!.intentId } : undefined;
 }
 
-async function enforceStepUpIdentity(subject: string, roles: string[], authTime?: number, requireFreshAuthTime = false) {
+async function enforceStepUpIdentity(subject: string, roles?: string[], authTime?: number, requireFreshAuthTime = false) {
   const cookieStore = await cookies();
   const intentCookie = cookieStore.get(USER_MANAGEMENT_STEP_UP_COOKIE)?.value;
   if (!intentCookie) {
@@ -62,7 +87,7 @@ async function enforceStepUpIdentity(subject: string, roles: string[], authTime?
   const secret = process.env.AUTH_SECRET;
   const intent = secret ? await verifyStepUpIntent(intentCookie, secret) : null;
   if (!intent) throw new AppCredentialsSignin("step_up_expired");
-  if (intent.subject !== subject || !hasAdminAccess(roles)) {
+  if (intent.subject !== subject || (roles && !hasAdminAccess(roles))) {
     throw new AppCredentialsSignin("step_up_account_mismatch");
   }
   if (requireFreshAuthTime && !completedStepUpWindow(intent, authTime, subject)) {
@@ -73,7 +98,7 @@ async function enforceStepUpIdentity(subject: string, roles: string[], authTime?
 // Both instances share the same provider/cookie configuration. Only the
 // internal instance exposes the bearer token; HTTP handlers always filter it.
 function keycloakConfig(serverOnly: boolean): NextAuthConfig {
-  const keycloakProvider = (passwordAction?: "setup" | "change") => {
+  const keycloakProvider = (action?: "setup" | "change" | "required-actions") => {
     const provider = Keycloak({
       clientId: process.env.KEYCLOAK_CLIENT_ID!,
       clientSecret: process.env.KEYCLOAK_CLIENT_SECRET!,
@@ -93,16 +118,16 @@ function keycloakConfig(serverOnly: boolean): NextAuthConfig {
         url: `${keycloakPublicIssuer}/protocol/openid-connect/auth`,
         params: {
           scope: "openid profile email",
-          ...(passwordAction
-            ? { kc_action: "UPDATE_PASSWORD", prompt: "login", max_age: "0" }
+          ...(action
+            ? { prompt: "login", max_age: "0", ...(action === "required-actions" ? { kc_idp_hint: "" } : { kc_action: "UPDATE_PASSWORD" }) }
             : { kc_idp_hint: "zoho" }),
         },
       },
     })
-    return passwordAction ? {
+    return action ? {
       ...provider,
-      id: `keycloak-password-${passwordAction}`,
-      name: `InOut password ${passwordAction}`,
+      id: action === "required-actions" ? ACCOUNT_CONTINUATION_PROVIDER : `keycloak-password-${action}`,
+      name: action === "required-actions" ? "InOut account security" : `InOut password ${action}`,
     } : provider
   }
 
@@ -143,7 +168,7 @@ function keycloakConfig(serverOnly: boolean): NextAuthConfig {
     providers: keycloakConfigured ? [Credentials({
       name: "InOut",
       credentials: { username: {}, password: { type: "password" }, otp: {} },
-      async authorize(credentials) {
+      async authorize(credentials, request) {
         try {
           const identity = await authenticateKeycloakCredentials(credentials, {
             issuer: keycloakPublicIssuer!, clientId: process.env.KEYCLOAK_CLIENT_ID!,
@@ -154,10 +179,20 @@ function keycloakConfig(serverOnly: boolean): NextAuthConfig {
         } catch (error) {
           if (error instanceof AppCredentialsSignin) throw error
           const failure = error instanceof KeycloakCredentialsError ? error : undefined
+          if (failure?.code === "account_action_required") {
+            if (!failure.subject || !process.env.AUTH_SECRET) throw new AppCredentialsSignin("service_unavailable")
+            await enforceStepUpIdentity(failure.subject)
+            const cookieStore = await cookies()
+            const appUrl = new URL(process.env.AUTH_URL || process.env.NEXTAUTH_URL || request.url)
+            cookieStore.set(ACCOUNT_CONTINUATION_COOKIE, await createAccountContinuation(failure.subject, process.env.AUTH_SECRET), {
+              httpOnly: true, sameSite: "lax", secure: appUrl.protocol === "https:",
+              path: "/api/auth", maxAge: ACCOUNT_CONTINUATION_MAX_AGE,
+            })
+          }
           throw new AppCredentialsSignin(failure?.code ?? "service_unavailable", failure?.stage, failure?.providerStatus)
         }
       },
-    }), keycloakProvider(), keycloakProvider("setup"), keycloakProvider("change")] : [],
+    }), keycloakProvider(), keycloakProvider("setup"), keycloakProvider("change"), keycloakProvider("required-actions")] : [],
     pages: { signIn: "/login", error: "/login" },
     callbacks: {
       async redirect({ url, baseUrl }) {
@@ -180,7 +215,8 @@ function keycloakConfig(serverOnly: boolean): NextAuthConfig {
               step_up_intent_id: stepUp?.intentId, error: undefined,
             } satisfies RoleToken
           }
-          if (!new Set(["keycloak", "keycloak-password-setup", "keycloak-password-change"]).has(account.provider)) return null
+          const accountContinuation = account.provider === ACCOUNT_CONTINUATION_PROVIDER
+          if (!accountContinuation && !new Set(["keycloak", "keycloak-password-setup", "keycloak-password-change"]).has(account.provider)) return null
           const accessToken = account.access_token
           const idToken = account.id_token
           if (typeof accessToken !== "string") return null
@@ -198,7 +234,21 @@ function keycloakConfig(serverOnly: boolean): NextAuthConfig {
             return null
           }
           const roles = rolesFromAccessToken(accessToken)
-          await enforceStepUpIdentity(subject, roles, authTimeFromToken(idToken), true)
+          const authTime = authTimeFromToken(idToken)
+          if (accountContinuation) {
+            const cookieStore = await cookies()
+            const continuation = await readAccountContinuation(cookieStore.get(ACCOUNT_CONTINUATION_COOKIE)?.value, process.env.AUTH_SECRET)
+            if (!continuation || continuation.subject !== subject || !authTime || authTime < continuation.issuedAt - 2 ||
+              (!hasAdminAccess(roles) && !roles.includes("operator"))) return null
+            try {
+              const result = await keycloakInteractionRequest({ ...verification, clientSecret: process.env.KEYCLOAK_CLIENT_SECRET! },
+                "required-actions", { subject })
+              if (!result.ok || (await result.json()).ok !== true) return null
+            } catch {
+              return null
+            }
+          }
+          await enforceStepUpIdentity(subject, roles, authTime, true)
           if (account.provider !== "keycloak-password-change") clearAdminOfflineStatusAfterSignIn(accessToken)
           const stepUp = await completedUserManagementStepUp(authTimeFromToken(idToken), subject, roles)
           const roleToken: RoleToken = {
@@ -220,7 +270,7 @@ function keycloakConfig(serverOnly: boolean): NextAuthConfig {
           return roleToken
         }
         if (token.provider !== "keycloak" && token.provider !== "credentials") return invalidSession(token as RoleToken)
-        return refreshKeycloakTokenSingleFlight(token as RoleToken, {
+        const refreshed = await refreshKeycloakTokenSingleFlight(token as RoleToken, {
           issuer: process.env.KEYCLOAK_JWKS_BASE || keycloakPublicIssuer,
           clientId: process.env.KEYCLOAK_CLIENT_ID,
           clientSecret: process.env.KEYCLOAK_CLIENT_SECRET,
@@ -228,6 +278,16 @@ function keycloakConfig(serverOnly: boolean): NextAuthConfig {
             await verifyKeycloakToken(value, { issuer: keycloakPublicIssuer!, clientId: process.env.KEYCLOAK_CLIENT_ID!, jwksIssuer: process.env.KEYCLOAK_JWKS_BASE }, "access", subject)
           },
         })
+        if (!refreshed.access_token || typeof refreshed.sub !== "string") return refreshed
+        const active = await validateAppSession(refreshed.access_token, refreshed.sub)
+        if (active === "revoked") return invalidSession(refreshed)
+        if (active === "unavailable") {
+          // Protected API routes still enforce revocation independently. Keep
+          // this cookie during a transient API outage and retry on the next
+          // auth request instead of signing every user out during downtime.
+          console.warn("[auth] Application session status could not be checked.")
+        }
+        return refreshed
       },
       async session({ session, token }) {
         return keycloakSession(session, token as RoleToken, serverOnly)

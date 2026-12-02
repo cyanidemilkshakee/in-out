@@ -27,6 +27,7 @@ export default function LoginForm({ redirectTo, stepUpLogin, initialError, passw
   const [confirmPassword, setConfirmPassword] = useState("")
   const [accountSetupRequired, setAccountSetupRequired] = useState(false)
   const [profileSetupRequired, setProfileSetupRequired] = useState(false)
+  const [securitySetupRequired, setSecuritySetupRequired] = useState(false)
   const [email, setEmail] = useState("")
   const [firstName, setFirstName] = useState("")
   const [lastName, setLastName] = useState("")
@@ -40,6 +41,7 @@ export default function LoginForm({ redirectTo, stepUpLogin, initialError, passw
     setSuccess(null)
     setAccountSetupRequired(false)
     setProfileSetupRequired(false)
+    setSecuritySetupRequired(false)
     setSubmitting(true)
     let navigating = false
 
@@ -100,7 +102,7 @@ export default function LoginForm({ redirectTo, stepUpLogin, initialError, passw
         else if (stepUpLogin && failureCode === "step_up_expired") {
           setError("This re-authentication request has expired. Return to Manage users and try again.")
         }
-        else if (failureCode === "account_action_required") setError("Your account needs an additional security action. Contact your administrator to complete it before signing in.")
+        else if (failureCode === "account_action_required") setSecuritySetupRequired(true)
         else if (failureCode === "service_unavailable" || errorCode === "Configuration") setError("Sign-in is temporarily unavailable. Please try again later.")
         else setError("Unable to sign in. Check your username, password, and authenticator code if you use one.")
         return
@@ -117,6 +119,20 @@ export default function LoginForm({ redirectTo, stepUpLogin, initialError, passw
         setSubmitting(false)
         pending.current = false
       }
+    }
+  }
+
+  async function continueAccountSecurity() {
+    if (pending.current) return
+    pending.current = true
+    setError(null)
+    setSubmitting(true)
+    try {
+      await signIn("keycloak-required-actions", { redirectTo })
+    } catch {
+      setError("Could not open Keycloak. Try again.")
+      setSubmitting(false)
+      pending.current = false
     }
   }
 
@@ -248,7 +264,18 @@ export default function LoginForm({ redirectTo, stepUpLogin, initialError, passw
           </form>
         </div>
       )}
-      {profileSetupRequired ? (
+      {securitySetupRequired ? (
+        <div className={styles.form} aria-busy={submitting}>
+          <p className={styles.formHint}>Continue to Keycloak and sign in as <strong>{username}</strong> to complete the account security steps.</p>
+          <button type="button" className={styles.button} disabled={submitting} onClick={() => void continueAccountSecurity()}>
+            {submitting ? "Opening Keycloak…" : "Continue to Keycloak"}
+          </button>
+          <button type="button" className={styles.recoveryLink} disabled={submitting} onClick={() => {
+            setSecuritySetupRequired(false)
+            setError(null)
+          }}>Back to sign in</button>
+        </div>
+      ) : profileSetupRequired ? (
         <form className={styles.form} method="post" action="/api/auth/profile/complete" onSubmit={completeRequiredProfile} aria-busy={submitting}>
           <input type="hidden" name="username" autoComplete="username" value={username} />
           <p className={styles.formHint}>Complete the required profile details to finish setting up your account.</p>
